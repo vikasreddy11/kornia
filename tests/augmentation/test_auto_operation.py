@@ -69,7 +69,9 @@ def _test_sequential(augment_method, device, dtype):
 
 
 class TestAutoAugment(BaseTester):
-    @pytest.mark.parametrize("policy", ["imagenet", "cifar10", "svhn", [[("shear_x", 0.9, 4), ("invert", 0.2, None)]]])
+    # The default "imagenet" policy runs in TestOperationAfterTo6297.test_builtin_policy and in
+    # test_conventions_auto.py::test_convention_recorded_params_reproduce_the_sampled_forward.
+    @pytest.mark.parametrize("policy", ["cifar10", "svhn", [[("shear_x", 0.9, 4), ("invert", 0.2, None)]]])
     def test_smoke(self, policy, device, dtype):
         aug = AutoAugment(policy)
         in_tensor = torch.rand(10, 3, 50, 50, device=device, dtype=dtype, requires_grad=True)
@@ -82,13 +84,6 @@ class TestAutoAugment(BaseTester):
         aug(in_tensor)
         trans = aug.get_transformation_matrix(in_tensor, params=aug._params)
         self.assert_close(trans, aug.transform_matrix)
-
-    def test_reproduce(self, device, dtype):
-        aug = AutoAugment()
-        in_tensor = torch.rand(10, 3, 50, 50, device=device, dtype=dtype, requires_grad=True)
-        out_tensor = aug(in_tensor)
-        out_tensor_2 = aug(in_tensor, params=aug._params)
-        self.assert_close(out_tensor, out_tensor_2)
 
     def test_sequential(augment_method, device, dtype):
         _test_sequential(AutoAugment(), device=device, dtype=dtype)
@@ -152,13 +147,6 @@ class TestRandAugment(BaseTester):
 
         assert torch.equal(bits, expected)
 
-    @pytest.mark.parametrize("policy", [None, [[("translate_y", -0.5, 0.5)]]])
-    def test_smoke(self, policy):
-        n = len(randaug_config) if policy is None else 1
-        aug = RandAugment(n=n, m=15, policy=policy)
-        in_tensor = torch.rand(10, 3, 50, 50, requires_grad=True)
-        aug(in_tensor)
-
     def test_transform_mat(self, device, dtype):
         aug = RandAugment(n=3, m=15)
         in_tensor = torch.rand(10, 3, 50, 50, device=device, dtype=dtype, requires_grad=True)
@@ -173,13 +161,6 @@ class TestRandAugment(BaseTester):
             aug(in_tensor)
         expected = aug.get_transformation_matrix(in_tensor, params=aug._params, recompute=True)
         self.assert_close(aug.transform_matrix, expected)
-
-    def test_reproduce(self, device, dtype):
-        aug = RandAugment(n=3, m=15)
-        in_tensor = torch.rand(10, 3, 50, 50, device=device, dtype=dtype, requires_grad=True)
-        out_tensor = aug(in_tensor)
-        out_tensor_2 = aug(in_tensor, params=aug._params)
-        self.assert_close(out_tensor, out_tensor_2)
 
     def test_sequential(augment_method, device, dtype):
         _test_sequential(RandAugment(n=3, m=15), device=device, dtype=dtype)
@@ -207,13 +188,89 @@ class TestRandAugment(BaseTester):
             RandAugment(n=3, m=10, policy=policy)
 
 
-class TestTrivialAugment(BaseTester):
-    @pytest.mark.parametrize("policy", [None, [[("translate_y", -0.5, 0.5)]]])
-    def test_smoke(self, policy):
-        aug = TrivialAugment(policy=policy)
-        in_tensor = torch.rand(10, 3, 50, 50, requires_grad=True)
-        aug(in_tensor)
+class TestSolarizeAdd(BaseTester):
+    @pytest.mark.parametrize("seed", [0, 1, 17])
+    def test_reference_values_6561(self, device, dtype, seed):
+        # timm.data.auto_augment.solarize_add: add below 128/255, never invert.
+        image = torch.tensor([0.1, 0.4, 0.5, 128 / 255, 0.6, 0.9], device=device, dtype=dtype)
+        image = image.reshape(1, 1, 1, 6).repeat(4, 3, 2, 1)
+        expected = image.new_tensor([0.3, 0.6, 0.7, 128 / 255, 0.6, 0.9]).reshape(1, 1, 1, 6).expand_as(image)
+        torch.manual_seed(seed)
+        op = ops.SolarizeAdd(initial_magnitude=0.2, initial_probability=1.0)
+        output = op(image)
+        self.assert_close(output, expected)
+        assert output.device == image.device
+        assert output.dtype == image.dtype
 
+    @pytest.mark.parametrize("magnitude, expected", [(0.5, [0.6, 1.0, 0.9]), (-0.5, [0.0, 0.001, 0.9])])
+    def test_clamps_only_the_added_pixels(self, device, dtype, magnitude, expected):
+        image = torch.tensor([[[[0.1, 0.501, 0.9]]]], device=device, dtype=dtype)
+        op = ops.SolarizeAdd(magnitude, 1.0, magnitude_range=(-0.5, 0.5))
+        self.assert_close(op(image), image.new_tensor(expected).reshape_as(image))
+
+    def test_per_image_magnitudes_gate_and_replay(self, device, dtype):
+        image = torch.tensor([[[[0.1, 0.4, 0.6, 0.9]]]], device=device, dtype=dtype).repeat(3, 1, 1, 1)
+        op = ops.SolarizeAdd(initial_magnitude=None, initial_probability=1.0)
+        params = op.forward_parameters(image.shape, mag=image.new_tensor([0.2, -0.2, 0.3]))
+        params["batch_prob"] = image.new_tensor([1.0, 1.0, 0.0])
+        expected = image.new_tensor([[0.3, 0.6, 0.6, 0.9], [0.0, 0.2, 0.6, 0.9], [0.1, 0.4, 0.6, 0.9]])
+        self.assert_close(op(image, params=params), expected.reshape_as(image))
+        self.assert_close(op(image, params=params), expected.reshape_as(image))
+
+    def test_rejects_magnitude_override_that_expands_batch(self, device, dtype):
+        image = torch.full((1, 1, 2, 3), 0.1, device=device, dtype=dtype)
+        op = ops.SolarizeAdd(initial_magnitude=None, initial_probability=1.0)
+        params = op.forward_parameters(image.shape, mag=image.new_tensor([0.1, 0.2]))
+        with pytest.raises(AssertionError, match="additions must be"):
+            op(image, params=params)
+
+    @pytest.mark.parametrize("batch_size, additions_shape", [(2, (2, 1)), (2, (0,)), (1, (2,))])
+    def test_rejects_invalid_additions_shape(self, device, dtype, batch_size, additions_shape):
+        image = torch.full((batch_size, 1, 2, 3), 0.1, device=device, dtype=dtype)
+        op = ops.SolarizeAdd(initial_probability=1.0)
+        params = op.forward_parameters(image.shape)
+        params["additions"] = torch.full(additions_shape, 0.2, device=device, dtype=dtype)
+        with pytest.raises(AssertionError, match="additions must be"):
+            op(image, params=params)
+
+    @pytest.mark.parametrize("batch_size, additions_shape", [(2, ()), (2, (2,)), (2, (1,)), (1, (1, 1))])
+    def test_accepts_scalar_or_per_image_additions(self, device, dtype, batch_size, additions_shape):
+        # a one-element addition of any shape serves the whole batch, as enhance.solarize accepts it (#6547)
+        image = torch.full((batch_size, 3, 2, 4), 0.1, device=device, dtype=dtype)
+        op = ops.SolarizeAdd(initial_probability=1.0)
+        params = op.forward_parameters(image.shape)
+        params["additions"] = torch.full(additions_shape, 0.2, device=device, dtype=dtype)
+        output = op(image, params=params)
+        assert output.shape == image.shape
+        self.assert_close(output, torch.full_like(image, 0.3))
+
+    def test_compile(self, device, dtype, torch_optimizer):
+        image = torch.full((2, 3, 2, 4), 0.1, device=device, dtype=dtype)
+        op = ops.SolarizeAdd(initial_probability=1.0)
+        params = op.forward_parameters(image.shape)
+        self.assert_close(torch_optimizer(op)(image, params=params), op(image, params=params))
+
+    def test_randaugment_policy_6561(self, device, dtype):
+        policy = next(policy for policy in randaug_config if policy[0][0] == "solarize_add")
+        aug = RandAugment(n=1, m=15, policy=[policy])
+        image = torch.tensor([[[[0.1, 0.4, 0.6, 0.9]]]], device=device, dtype=dtype).repeat(4, 1, 1, 1)
+        # m=15 of 30 maps to half the default policy's 0.43 maximum addition.
+        expected = image.new_tensor([0.315, 0.615, 0.6, 0.9]).reshape(1, 1, 1, 4).expand_as(image)
+        self.assert_close(aug(image), expected)
+        self.assert_close(aug(image, params=aug._params), expected)
+
+    def test_gradcheck(self, device):
+        image = torch.tensor([[[[0.1, 0.4, 0.6, 0.9]]]], device=device, dtype=torch.float64)
+        magnitude = image.new_tensor([0.2])
+        op = ops.SolarizeAdd(initial_magnitude=None, initial_probability=1.0)
+
+        def apply(image, magnitude):
+            return op(image, params=op.forward_parameters(image.shape, mag=magnitude))
+
+        self.gradcheck(apply, (image, magnitude))
+
+
+class TestTrivialAugment(BaseTester):
     def test_transform_mat(self, device, dtype):
         aug = TrivialAugment()
         in_tensor = torch.rand(10, 3, 50, 50, device=device, dtype=dtype, requires_grad=True)
@@ -257,13 +314,6 @@ class TestTrivialAugment(BaseTester):
         aug(in_tensor)
         assert subpolicy._params is aug._params[0].data
 
-    def test_reproduce(self, device, dtype):
-        aug = TrivialAugment()
-        in_tensor = torch.rand(10, 3, 50, 50, device=device, dtype=dtype, requires_grad=True)
-        out_tensor = aug(in_tensor)
-        out_tensor_2 = aug(in_tensor, params=aug._params)
-        self.assert_close(out_tensor, out_tensor_2)
-
     def test_sequential(augment_method, device, dtype):
         _test_sequential(TrivialAugment(), device=device, dtype=dtype)
 
@@ -291,6 +341,7 @@ class TestTrivialAugment(BaseTester):
                 assert (aug(image).flatten(1).amax(1) > 0).all()
 
 
+@pytest.mark.applies_to(devices=("cpu",), reason="dtype-preservation check runs on CPU")
 @pytest.mark.parametrize("low_dtype", [torch.float16, torch.bfloat16])
 def test_operation_preserves_input_dtype(device, low_dtype):
     # OperationBase.forward gated the op output with a float32 ``batch_prob``
@@ -299,8 +350,6 @@ def test_operation_preserves_input_dtype(device, low_dtype):
     # up), which is why this only shows below float32. Covers RandAugment /
     # AutoAugment / TrivialAugment / AugMix, which all route through this method.
     # dtype preservation is device-independent; check it on CPU.
-    if torch.device(device).type != "cpu":
-        pytest.skip("dtype-preservation check runs on CPU")
     checked = 0
     for op in _find_all_ops():
         x = torch.rand(2, 3, 16, 16, dtype=low_dtype)

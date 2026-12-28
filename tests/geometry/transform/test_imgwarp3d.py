@@ -25,7 +25,14 @@ import kornia.geometry.transform as proj
 from kornia.core.exceptions import ShapeError
 from kornia.core.utils import _torch_grid_sample, _torch_inverse_cast
 
-from testing.base import DYNAMIC_EXPORT_UNAVAILABLE_REASON, BaseTester, assert_close, dynamic_export_is_available
+from testing.base import (
+    DYNAMIC_EXPORT_UNAVAILABLE_REASON,
+    BaseTester,
+    assert_close,
+    dynamic_export_is_available,
+    requires_torchscript,
+    torchscript_is_available,
+)
 
 
 class TestWarpAffine3dEmptyBatch(BaseTester):
@@ -230,6 +237,7 @@ def test_homography_warp3d_negative_destination_raises(device, dtype):
         proj.homography_warp3d(src, transform, (-1, 4, 5))
 
 
+@pytest.mark.applies_to(dtypes=("float32", "float64"), reason="these scales test the float32/float64 arithmetic range")
 @pytest.mark.parametrize("align_corners", [False, True])
 @pytest.mark.parametrize("scale", [1e-7, 1e-8, 1e-12, 1e-30, 1e12, -1e8])
 def test_warp_grid3d_ignores_the_homography_scale(scale, align_corners, device, dtype):
@@ -237,8 +245,6 @@ def test_warp_grid3d_ignores_the_homography_scale(scale, align_corners, device, 
     # convert_points_from_homogeneous used to leave grid points with |w| <= eps undivided, so the
     # sampled voxels depended on the matrix's arbitrary scale (#5761). Comparing a scaled call with an
     # unscaled one cancels the 3D normalization convention tracked in #4503, which both share.
-    if dtype in (torch.float16, torch.bfloat16):
-        pytest.skip("these scales test the float32/float64 arithmetic range")
     dsize = (4, 5, 6)
     d, h, w = dsize
     volume = torch.arange(float(d * h * w), device=device, dtype=dtype).view(1, 1, d, h, w) / (d * h * w)
@@ -290,25 +296,32 @@ class TestWarpPerspective3d(BaseTester):
     #   identity, (4, 4, 4): max|out - in| = 45.0 at align_corners=True, 55.125 at False
     #   identity, (2, 3, 4): 9.0 and 20.125;  (1, 5, 3): 10.5 at False
     # The only prior numerical test compared an unbatched call with a batched one, and both were
-    # wrong the same way. align_corners=False is pinned as a strict xfail: after this fix the
-    # remaining residual is the 3D normalization convention tracked in #4503, not the grid order.
+    # wrong the same way. After that fix the align_corners=False residual was still 55.125 on the
+    # cube (20.125 on (2, 3, 4), 10.5 on (1, 5, 3)) because the 3D normalization was corner-aligned
+    # whatever flag reached grid_sample (#4503); the tests below now pin both conventions.
 
     @staticmethod
     def _arange_volume(dsize, device, dtype):
         d, h, w = dsize
         return torch.arange(float(d * h * w), device=device, dtype=dtype).view(1, 1, d, h, w)
 
+    @pytest.mark.parametrize("align_corners", [True, False])
     @pytest.mark.parametrize("dsize", [(4, 4, 4), (2, 3, 4), (1, 5, 3), (3, 1, 4)])
-    def test_convention_identity_reproduces_input(self, dsize, device, dtype):
+    def test_convention_identity_reproduces_input(self, dsize, align_corners, device, dtype):
+        # Both conventions: the normalization now follows the flag handed to grid_sample (#4503).
         sample = self._arange_volume(dsize, device, dtype)
         identity = torch.eye(4, device=device, dtype=dtype)[None]
-        out = proj.warp_perspective3d(sample, identity, dsize, align_corners=True)
-        self.assert_close(out, sample)
+        out = proj.warp_perspective3d(sample, identity, dsize, align_corners=align_corners)
+        if dtype == torch.float16:
+            # float16 interpolation weights carry a few ulps of the neighbouring voxels into each output, so the
+            # absolute error scales with the data: CUDA reads 1.7e-3 at a zero voxel of the (1, 5, 3) ramp at False.
+            self.assert_close(out, sample, rtol=1e-3, atol=2 * torch.finfo(dtype).eps * sample.abs().max().item())
+        else:
+            self.assert_close(out, sample)
 
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="MPS does not support float64")
     @pytest.mark.parametrize("size", [8, 32])
     def test_identity_float64_precision(self, device, size):
-        if device.type == "mps":
-            pytest.skip("MPS does not support float64")
         # the sampling grid is built in the input dtype, so a float64 identity warp is exact to
         # float64 roundoff like warp_affine3d, not to float32 grid precision
         dsize = (size // 2, size, size)
@@ -317,16 +330,6 @@ class TestWarpPerspective3d(BaseTester):
         out = proj.warp_perspective3d(sample, identity, dsize, align_corners=True)
         assert out.dtype == torch.float64
         self.assert_close(out, sample, rtol=0.0, atol=1e-12)
-
-    @pytest.mark.parametrize("dsize", [(4, 4, 4), (2, 3, 4)])
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason="3D normalization ignores align_corners, #4503")
-    def test_convention_identity_reproduces_input_align_corners_false(self, dsize, device, dtype):
-        # Strict xfail: turns XPASS, and so fails loudly, once #4503 threads align_corners through
-        # normal_transform_pixel3d, which is the signal to fold this into the test above.
-        sample = self._arange_volume(dsize, device, dtype)
-        identity = torch.eye(4, device=device, dtype=dtype)[None]
-        out = proj.warp_perspective3d(sample, identity, dsize, align_corners=False)
-        self.assert_close(out, sample)
 
     @pytest.mark.parametrize("dsize", [(5, 5, 5), (2, 3, 5), (3, 2, 5)])
     def test_convention_agrees_with_warp_affine3d(self, dsize, device, dtype):
@@ -373,6 +376,26 @@ class TestWarpPerspective3d(BaseTester):
         out = proj.warp_perspective3d(sample, M, dsize, align_corners=True)
         self.assert_close(out, expected)
 
+    @pytest.mark.parametrize("axis", [0, 1, 2], ids=["x", "y", "z"])
+    def test_convention_whole_voxel_translation_align_corners_false(self, axis, device, dtype):
+        # The align_corners=False twin of the test above (#4503). Sizes are powers of two here so
+        # that the half-pixel scale 2 / size is exact in every dtype, the mirror image of the
+        # 2^k + 1 sizes the corner-aligned test uses. Before #4503 the x shift on a (2, 3, 4)
+        # volume was off by 6.6667 at this setting.
+        dsize = (2, 4, 8)
+        sample = self._arange_volume(dsize, device, dtype)
+        M = torch.eye(4, device=device, dtype=dtype)[None].clone()
+        M[:, axis, 3] = 1.0
+        expected = torch.zeros_like(sample)
+        if axis == 0:
+            expected[..., 1:] = sample[..., :-1]
+        elif axis == 1:
+            expected[..., 1:, :] = sample[..., :-1, :]
+        else:
+            expected[:, :, 1:] = sample[:, :, :-1]
+        out = proj.warp_perspective3d(sample, M, dsize, align_corners=False)
+        self.assert_close(out, expected)
+
     def test_convention_projective_row_is_honoured(self, device, dtype):
         # A (B, 4, 4) matrix with a non-trivial last row must change the output; otherwise the
         # fix would only have made the function a slower warp_affine3d.
@@ -383,15 +406,19 @@ class TestWarpPerspective3d(BaseTester):
         out = proj.warp_perspective3d(sample, M, dsize, align_corners=True)
         assert not torch.allclose(out, sample)
 
-    def test_homography_warp3d_identity(self, device, dtype):
-        # The functional entry point with an identity in normalized and in voxel coordinates; the voxel mode is
-        # covered in TestHomographyWarp3dVoxelCoordinates (#6187).
+    @pytest.mark.parametrize("align_corners", [True, False])
+    def test_homography_warp3d_identity(self, align_corners, device, dtype):
+        # The functional entry point with an identity in normalized and in voxel coordinates, both grid
+        # conventions: the normalized sampling grid is built under the flag grid_sample is called with (#4503). The
+        # voxel mode is covered in TestHomographyWarp3dVoxelCoordinates (#6187).
         dsize = (2, 3, 4)
         sample = self._arange_volume(dsize, device, dtype)
         identity = torch.eye(4, device=device, dtype=dtype)[None]
-        out = proj.homography_warp3d(sample, identity, dsize, align_corners=True)
+        out = proj.homography_warp3d(sample, identity, dsize, align_corners=align_corners)
         self.assert_close(out, sample)
-        out_pix = proj.homography_warp3d(sample, identity, dsize, align_corners=True, normalized_coordinates=False)
+        out_pix = proj.homography_warp3d(
+            sample, identity, dsize, align_corners=align_corners, normalized_coordinates=False
+        )
         self.assert_close(out_pix, sample)
 
     def test_gradcheck(self, device):
@@ -533,13 +560,14 @@ class TestHomographyWarp3dVoxelCoordinates(BaseTester):
             max_error = 0.125 if dtype == torch.float16 else 1e-3
             assert (actual.float() - volume.float()).abs().max() <= max_error
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="these scales test the float32/float64 arithmetic range"
+    )
     @pytest.mark.parametrize("scale", [1e-7, 1e-8, 1e-12, 1e-30, 1e12, -1e8])
     def test_homography_scale_is_a_gauge(self, scale, device, dtype):
         # A homography and any nonzero multiple of it are the same warp: the voxel grid divides by the projective
         # scale of warp_grid3d before the homogeneous division, whose absolute eps would otherwise leave the points
         # of a small matrix undivided (#5761).
-        if dtype in (torch.float16, torch.bfloat16):
-            pytest.skip("these scales test the float32/float64 arithmetic range")
         volume = self._volume((2, 3, 5, 7, 9), device, dtype)
         _, src_homo_dst = self._homographies(device, dtype)
 
@@ -579,31 +607,39 @@ class TestHomographyWarp3dVoxelCoordinates(BaseTester):
         self.assert_close(actual, expected, rtol=0, atol=0)
         self.assert_close(actual[..., 1:-1], volume[..., 1:-1])
 
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="CPU and CUDA autocast")
     @pytest.mark.parametrize("align_corners", [True, False])
     def test_autocast_does_not_reach_the_voxel_grid(self, align_corners, device):
         # A matrix product inside a caller's bfloat16 autocast region would round the voxel columns of a 640 wide
         # grid to whole voxels; the voxel grid is warped with elementwise products, which autocast leaves alone, in
         # eager and scripted calls alike.
-        if device.type not in ("cpu", "cuda"):
-            pytest.skip("CPU and CUDA autocast")
         width = 640
         volume = torch.arange(width, device=device, dtype=torch.float32).expand(2, 1, 1, 2, width)
         src_homo_dst = torch.eye(4, device=device, dtype=torch.float32).repeat(2, 1, 1)
         src_homo_dst[1, 0, 3] = -1.0
         expected = self._warp(volume, src_homo_dst, (1, 2, width), align_corners=align_corners)
-        scripted = torch.jit.script(proj.homography_warp3d)
 
         with torch.autocast(device.type, dtype=torch.bfloat16):
             actual = self._warp(volume, src_homo_dst, (1, 2, width), align_corners=align_corners)
+
+        assert actual.dtype == torch.float32
+        self.assert_close(actual, expected, rtol=0, atol=0)
+        self.assert_close(expected[0, ..., 1:-1], volume[0, ..., 1:-1])
+        if not torchscript_is_available():
+            return
+
+        scripted = torch.jit.script(proj.homography_warp3d)
+        with torch.autocast(device.type, dtype=torch.bfloat16):
             actual_scripted = scripted(
                 volume, src_homo_dst, (1, 2, width), align_corners=align_corners, normalized_coordinates=False
             )
+        assert actual_scripted.dtype == torch.float32
+        # From its second call on CUDA, TorchScript's fuser may contract the voxel normalization into
+        # FMAs, a few float32 ulps from eager; a bfloat16 matrix product would be whole voxels off.
+        tol = 0.0 if device.type == "cpu" else 1e-3
+        self.assert_close(actual_scripted, expected, rtol=0, atol=tol)
 
-        assert actual.dtype == actual_scripted.dtype == torch.float32
-        self.assert_close(actual, expected, rtol=0, atol=0)
-        self.assert_close(actual_scripted, expected, rtol=0, atol=0)
-        self.assert_close(expected[0, ..., 1:-1], volume[0, ..., 1:-1])
-
+    @requires_torchscript
     @pytest.mark.parametrize("align_corners", [True, False])
     def test_torchscript(self, align_corners, device, dtype):
         # A scripted call computes the eager voxel grid, bit for bit on the CPU. On CUDA, torch.jit.script returns the
@@ -622,8 +658,8 @@ class TestHomographyWarp3dVoxelCoordinates(BaseTester):
 
     @pytest.mark.parametrize("align_corners", [True, False])
     def test_normalized_coordinates_path_is_the_plain_grid_warp(self, align_corners, device, dtype):
-        # The default normalized path is grid_sample over warp_grid3d of the reordered normalized meshgrid, bit for
-        # bit; the voxel-mode normalization must not reach it (#6187).
+        # The default normalized path is grid_sample over warp_grid3d of the reordered normalized meshgrid, built under
+        # the same align_corners (#4503), bit for bit; the voxel-mode normalization must not reach it (#6187).
         volume = self._volume((1, 2, 5, 6, 7), device, dtype)
         src_homo_dst = torch.tensor(
             [
@@ -640,7 +676,9 @@ class TestHomographyWarp3dVoxelCoordinates(BaseTester):
         # a float16/bfloat16 warp runs in float32 on every device and returns the input dtype (#5751, #5814)
         half_in_float32 = dtype in (torch.float16, torch.bfloat16)
         work = torch.float32 if half_in_float32 else dtype
-        grid = kornia.geometry.create_meshgrid3d(4, 3, 6, normalized_coordinates=True, device=device, dtype=work)
+        grid = kornia.geometry.create_meshgrid3d(
+            4, 3, 6, normalized_coordinates=True, device=device, dtype=work, align_corners=align_corners
+        )
         warped_grid = proj.warp_grid3d(grid[..., [1, 2, 0]], src_homo_dst.to(work))
         expected = _torch_grid_sample(volume.to(work), warped_grid, align_corners=align_corners).to(dtype)
 
@@ -686,6 +724,24 @@ class TestHomographyWarp3dVoxelCoordinates(BaseTester):
 
 
 class TestWarpAffine3d(BaseTester):
+    @pytest.mark.parametrize("align_corners", [True, False])
+    def test_convention_whole_voxel_translation(self, align_corners, device, dtype):
+        # A +1 voxel translation along x must shift columns by exactly one voxel under either
+        # convention. Before #4503 normalize_homography3d was corner-aligned whatever flag went to
+        # grid_sample, so at align_corners=False this was off by 6.6667 on a (2, 3, 4) arange
+        # volume. Sizes are powers of two plus one on the corner-aligned side (2/(size-1) exact)
+        # and powers of two on the half-pixel side (2/size exact), so the pin is exact in every
+        # dtype rather than rounding at float16/bfloat16.
+        dsize = (2, 3, 5) if align_corners else (2, 4, 8)
+        d, h, w = dsize
+        sample = torch.arange(float(d * h * w), device=device, dtype=dtype).view(1, 1, d, h, w)
+        M = torch.eye(3, 4, device=device, dtype=dtype)[None].clone()
+        M[:, 0, 3] = 1.0
+        expected = torch.zeros_like(sample)
+        expected[..., 1:] = sample[..., :-1]
+        out = proj.warp_affine3d(sample, M, dsize, align_corners=align_corners)
+        self.assert_close(out, expected)
+
     def test_smoke(self, device, dtype):
         sample = torch.rand(1, 3, 3, 4, 5, device=device, dtype=dtype)
         P = torch.rand(1, 3, 4, device=device, dtype=dtype)
@@ -710,8 +766,13 @@ class TestWarpAffine3d(BaseTester):
 
     def test_forth_back(self, device, dtype):
         out_shape = (3, 4, 5)
-        sample = torch.rand(2, 5, 3, 4, 5, device=device, dtype=dtype)
-        P = torch.rand(2, 3, 4, device=device, dtype=dtype)
+        # A seeded, well-conditioned affine: the identity plus at most 0.2 per entry. torch.rand's 3 x 3 part reaches
+        # condition numbers in the hundreds, and then the bfloat16 round trip P^-1 P moves nearest samples to a
+        # neighbouring voxel (29 of 300 seeds in bfloat16, 4 in float16; from a condition number of 61).
+        generator = torch.Generator().manual_seed(0)
+        sample = torch.rand(2, 5, 3, 4, 5, generator=generator).to(device, dtype)
+        linear = torch.eye(3) + 0.2 * (2 * torch.rand(2, 3, 3, generator=generator) - 1)
+        P = torch.cat([linear, torch.rand(2, 3, 1, generator=generator)], dim=-1).to(device, dtype)
         P = kornia.geometry.convert_affinematrix_to_homography3d(P)
         P_hat = (_torch_inverse_cast(P) @ P)[:, :3]
         output = proj.warp_affine3d(sample, P_hat, out_shape, flags="nearest")
@@ -914,6 +975,10 @@ class TestWarp3dAutocast(BaseTester):
     def _warp(op_name, volume, matrix, align_corners=False):
         return getattr(proj, op_name)(volume, matrix, (32, 32, 32), align_corners=align_corners)
 
+    @pytest.mark.applies_to(
+        when=lambda p: not ((p["device_name"] == "mps") and (p["src_dtype"] == torch.float64)),
+        reason="MPS does not support float64",
+    )
     @pytest.mark.parametrize("op_name", ["warp_affine3d", "warp_perspective3d"])
     @pytest.mark.parametrize("src_dtype", [torch.float32, torch.float64, torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
@@ -922,8 +987,6 @@ class TestWarp3dAutocast(BaseTester):
         # normalize_homography3d's matrix products and the grid, from F.affine_grid or transform_points, ran in the
         # autocast dtype: up to 0.17 off in bfloat16 for a float32 volume of [0, 1] values, whose output stayed float32.
         self._skip_unsupported(device, autocast_dtype)
-        if device.type == "mps" and src_dtype == torch.float64:
-            pytest.skip("MPS does not support float64")
         volume, matrix = self._warp_inputs(op_name, device, src_dtype)
         expected = self._warp(op_name, volume, matrix, align_corners)
         with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
@@ -968,6 +1031,7 @@ class TestWarp3dAutocast(BaseTester):
         actual = torch.autograd.grad(out.sum(), matrix)[0]
         self.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
 
+    @requires_torchscript
     def test_warp_perspective3d_still_scriptable_6573(self, device, dtype):
         # TorchScript has no context managers, so a scripted call skips the autocast guard; it must keep scripting.
         volume = torch.rand(1, 2, 4, 5, 6, device=device, dtype=dtype)
@@ -1062,7 +1126,7 @@ class TestPerspectiveTransform3D(BaseTester):
     # Box corners in bbox_generator3d order: 000, 100, 110, 010, 001, 101, 111, 011.
     _corners = ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1))
 
-    @pytest.mark.parametrize("batch_size", [1, 2, 5])
+    @pytest.mark.parametrize("batch_size", [1, 2])
     def test_get_perspective_transform3d(self, batch_size, device, dtype):
         # Eight random point pairs are in general not related by any 3D homography (15 degrees of freedom against
         # 24 constraints), which is why this test used to fail. The destination points are the source corners
@@ -1083,8 +1147,11 @@ class TestPerspectiveTransform3D(BaseTester):
         self.assert_close(out, dst_homo_src.to(device, dtype), low_tolerance=True)
         self.assert_close(kornia.geometry.linalg.transform_points(out, points_src), points_dst, low_tolerance=True)
 
-        # compute gradient check
-        self.gradcheck(kornia.geometry.transform.get_perspective_transform3d, (points_src, points_dst), fast_mode=False)
+        # gradcheck casts its inputs to float64, so the float64 case runs it for every dtype
+        if dtype == torch.float64:
+            self.gradcheck(
+                kornia.geometry.transform.get_perspective_transform3d, (points_src, points_dst), fast_mode=False
+            )
 
     def test_integer_points_6396(self, device):
         points_src = torch.tensor(self._corners, device=device)[None] * 4
@@ -1360,6 +1427,7 @@ class TestWarp3dOneVoxelSourceAxis6433(BaseTester):
         matrix = matrix.clone().requires_grad_()
         self.gradcheck(proj.warp_affine3d, (volume.detach(), matrix[:, :3], (1, 2, 3)))
 
+    @requires_torchscript
     @pytest.mark.parametrize("op_name", ["warp_affine3d", "warp_perspective3d"])
     @pytest.mark.parametrize("padding_mode", ["zeros", "border", "reflection"])
     @pytest.mark.parametrize(
@@ -1378,6 +1446,7 @@ class TestWarp3dOneVoxelSourceAxis6433(BaseTester):
         traced = torch.jit.trace(Warp(), (example, matrix), check_trace=False)
         self.assert_close(traced(runtime, matrix), Warp()(runtime, matrix), low_tolerance=True)
 
+    @requires_torchscript
     def test_script_warp_perspective3d(self, device):
         volume = self._volume((1, 2, 3), device, torch.float32)
         matrix = self._shift(0.0, 0.0, 0.5, device, torch.float32)

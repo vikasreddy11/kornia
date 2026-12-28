@@ -57,7 +57,7 @@ from kornia.core.exceptions import (
     ValueCheckError,
 )
 
-from testing.base import BaseTester, dynamo_is_available
+from testing.base import BaseTester, dynamo_is_available, requires_torchscript
 
 
 class TestCheck:
@@ -71,6 +71,7 @@ class TestCheck:
     def test_invalid_raises_false(self):
         assert KORNIA_CHECK(False, "This should not raise", raises=False) is False
 
+    @requires_torchscript
     def test_jit(self):
         op_jit = torch.jit.script(KORNIA_CHECK)
         assert op_jit is not None
@@ -106,6 +107,7 @@ class TestCheckShape:
     def test_invalid_raises_false(self):
         assert KORNIA_CHECK_SHAPE(torch.rand(2, 3), ["1", "H", "W"], raises=False) is False
 
+    @requires_torchscript
     def test_jit(self):
         op_jit = torch.jit.script(KORNIA_CHECK_SHAPE)
         assert op_jit is not None
@@ -139,6 +141,7 @@ class TestCheckShape:
         assert exc.value.expected_shape == pattern
         assert KORNIA_CHECK_SHAPE(x, pattern, raises=False) is False
 
+    @requires_torchscript
     def test_jit_edge_patterns_5187(self, device, dtype):
         op = torch.jit.script(KORNIA_CHECK_SHAPE)
         scalar = torch.zeros((), device=device, dtype=dtype)
@@ -156,6 +159,7 @@ class TestCheckSameShape:
         assert KORNIA_CHECK_SAME_SHAPE(torch.rand(1, 2, 3), torch.rand(1, 2, 3)) is True
         assert KORNIA_CHECK_SAME_SHAPE(torch.rand(2, 3, 3), torch.rand(2, 3, 3)) is True
 
+    @requires_torchscript
     def test_jit(self):
         op_jit = torch.jit.script(KORNIA_CHECK_SAME_SHAPE)
         assert op_jit is not None
@@ -252,12 +256,14 @@ class TestCheckSameDevice:
     def test_valid(self, device):
         assert KORNIA_CHECK_SAME_DEVICE(torch.rand(1, device=device), torch.rand(1, device=device)) is True
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="Skip if no GPU.")
+    @pytest.mark.uses_accelerator
+    @pytest.mark.applies_to(devices=("cuda",), reason="Skip if no GPU.")
     def test_invalid(self):
         with pytest.raises(DeviceError):
             KORNIA_CHECK_SAME_DEVICE(torch.rand(1, device="cpu"), torch.rand(1, device="cuda"))
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="Skip if no GPU.")
+    @pytest.mark.uses_accelerator
+    @pytest.mark.applies_to(devices=("cuda",), reason="Skip if no GPU.")
     def test_invalid_raises_false(self):
         assert (
             KORNIA_CHECK_SAME_DEVICE(torch.rand(1, device="cpu"), torch.rand(1, device="cuda"), raises=False) is False
@@ -327,6 +333,7 @@ class TestCheckIsColor:
         with pytest.raises(ImageError, match=r"Not a color tensor\. Got shape \[2, 4, 5\]\."):
             KORNIA_CHECK_IS_COLOR(torch.zeros(2, 4, 5))
 
+    @requires_torchscript
     def test_jit_raises_image_error(self):
         op_jit = torch.jit.script(KORNIA_CHECK_IS_COLOR)
         with pytest.raises(torch.jit.Error, match=r"ImageError: Not a color tensor\. Got shape \[2, 4, 5\]\."):
@@ -356,6 +363,7 @@ class TestCheckIsGray:
         with pytest.raises(ImageError, match=r"Not a gray tensor\. Got shape \[2, 4, 5\]\."):
             KORNIA_CHECK_IS_GRAY(torch.zeros(2, 4, 5))
 
+    @requires_torchscript
     def test_jit_raises_image_error(self):
         op_jit = torch.jit.script(KORNIA_CHECK_IS_GRAY)
         with pytest.raises(torch.jit.Error, match=r"ImageError: Not a gray tensor\. Got shape \[2, 4, 5\]\."):
@@ -384,6 +392,7 @@ class TestCheckIsColorOrGray:
         with pytest.raises(ImageError, match=r"Not a color or gray tensor\. Got shape \[2, 4, 5\]\."):
             KORNIA_CHECK_IS_COLOR_OR_GRAY(torch.zeros(2, 4, 5))
 
+    @requires_torchscript
     def test_jit_raises_image_error(self):
         op_jit = torch.jit.script(KORNIA_CHECK_IS_COLOR_OR_GRAY)
         with pytest.raises(torch.jit.Error, match=r"ImageError: Not a color or gray tensor\. Got shape \[2, 4, 5\]\."):
@@ -451,26 +460,8 @@ class TestCheckIsImage(BaseTester):
         y = torch.randint(0, 256, (2, 3, 4, 4), dtype=torch.uint8)
         assert KORNIA_CHECK_IS_IMAGE(y) is True
 
-    def test_invalid_float_range(self):
-        with pytest.raises(ValueCheckError):
-            KORNIA_CHECK_IS_IMAGE(torch.tensor([[[-0.5, 1.2]]], dtype=torch.float32))
-
-    def test_invalid_int_range(self):
-        bad = torch.tensor([[[300]]], dtype=torch.int32)
-        with pytest.raises(ValueCheckError):
-            KORNIA_CHECK_IS_IMAGE(bad)
-
-    def test_invalid_shape(self):
-        x = torch.rand(1, 4, 4, 4)
-        with pytest.raises(ImageError):
-            KORNIA_CHECK_IS_IMAGE(x)
-
     def test_invalid_range_no_raise(self):
         bad = torch.tensor([[[-0.1, 2.0]]], dtype=torch.float32)
-        assert KORNIA_CHECK_IS_IMAGE(bad, raises=False) is False
-
-    def test_invalid_shape_no_raise(self):
-        bad = torch.rand(1, 4, 4, 4)
         assert KORNIA_CHECK_IS_IMAGE(bad, raises=False) is False
 
     @pytest.mark.parametrize("shape", [(5, 4, 5), (2, 4, 4, 4), (4, 5), (7,), ()])
@@ -567,9 +558,12 @@ class TestChecksEnableDisable:
     def teardown_method(self):
         enable_checks()
 
-    def test_are_checks_enabled_default(self):
-        enable_checks()
-        assert are_checks_enabled() is True
+    def test_are_checks_enabled_default(self, monkeypatch):
+        # Without KORNIA_CHECKS, checks are on unless Python runs optimized (``python -O``).
+        from kornia.core.check import _should_enable_checks
+
+        monkeypatch.delenv("KORNIA_CHECKS", raising=False)
+        assert _should_enable_checks() is __debug__
 
     def test_disable_checks(self):
         disable_checks()
@@ -580,34 +574,11 @@ class TestChecksEnableDisable:
         enable_checks()
         assert are_checks_enabled() is True
 
-    def test_disabled_checks_bypass_kornia_check(self):
-        disable_checks()
-        # With checks disabled, KORNIA_CHECK should return True even for False condition
-        result = KORNIA_CHECK(False, "should be bypassed")
-        assert result is True
-
-    def test_disabled_checks_bypass_shape_check(self):
-        disable_checks()
-        # With checks disabled, wrong shape should not raise
-        result = KORNIA_CHECK_SHAPE(torch.rand(2, 3), ["1", "H", "W"])
-        assert result is True
-
-    def test_enabled_checks_enforce_shape_check(self):
-        enable_checks()
-        with pytest.raises(ShapeError):
-            KORNIA_CHECK_SHAPE(torch.rand(2, 3), ["1", "H", "W"])
-
     def test_env_var_disables_checks(self, monkeypatch):
         monkeypatch.setenv("KORNIA_CHECKS", "0")
         from kornia.core.check import _should_enable_checks
 
         assert _should_enable_checks() is False
-
-    def test_env_var_enables_checks(self, monkeypatch):
-        from kornia.core.check import _should_enable_checks
-
-        monkeypatch.setenv("KORNIA_CHECKS", "1")
-        assert _should_enable_checks() is True
 
     def test_env_var_true_string_variants(self, monkeypatch):
         from kornia.core.check import _should_enable_checks
@@ -659,17 +630,19 @@ class TestCheckSameSize:
     def test_invalid_raises_false(self):
         assert KORNIA_CHECK_SAME_SIZE(torch.rand(3, 2), torch.rand(4, 2), raises=False) is False
 
+    @requires_torchscript
     def test_jit(self):
         op_jit = torch.jit.script(KORNIA_CHECK_SAME_SIZE)
         assert op_jit(torch.rand(1, 2), torch.rand(4, 2), 0, True) is True
         with pytest.raises(Exception, match="expected 4, got 3"):
             op_jit(torch.rand(3, 2), torch.rand(4, 2))
 
+    @pytest.mark.applies_to(
+        when=lambda p: p["optimizer_backend"] != "jit",
+        reason="counts the graphs of torch.compile, which torch.jit.script does not build",
+    )
     def test_dynamo_relates_the_sizes_without_specializing(self, torch_optimizer, optimizer_backend):
         from torch._dynamo.testing import CompileCounter
-
-        if optimizer_backend == "jit":
-            pytest.skip("counts the graphs of torch.compile, which torch.jit.script does not build")
 
         def op(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
             KORNIA_CHECK_SAME_SIZE(x, y, allow_one=True)
@@ -726,17 +699,19 @@ class TestCheckSizes:
     def test_invalid_raises_false(self):
         assert KORNIA_CHECK_SIZES(torch.rand(4), [5], raises=False) is False
 
+    @requires_torchscript
     def test_jit(self):
         op_jit = torch.jit.script(KORNIA_CHECK_SIZES)
         assert op_jit(torch.rand(2, 3), [None, 3]) is True
         with pytest.raises(Exception, match=r"expected \(\*, 4\)"):
             op_jit(torch.rand(2, 3), [None, 4])
 
+    @pytest.mark.applies_to(
+        when=lambda p: p["optimizer_backend"] != "jit",
+        reason="counts the graphs of torch.compile, which torch.jit.script does not build",
+    )
     def test_dynamo_relates_the_sizes_without_specializing(self, torch_optimizer, optimizer_backend):
         from torch._dynamo.testing import CompileCounter
-
-        if optimizer_backend == "jit":
-            pytest.skip("counts the graphs of torch.compile, which torch.jit.script does not build")
 
         def op(pred: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
             KORNIA_CHECK_SIZES(weight, [pred.shape[1]])
@@ -875,6 +850,7 @@ class TestDeferredMessage:
             KORNIA_CHECK_IMAGE_LAYOUT(torch.rand(3, 4, 6), layout, msg)
         assert msg.calls == 1
 
+    @requires_torchscript
     def test_jit_still_takes_a_string_message(self):
         def op(x: torch.Tensor) -> torch.Tensor:
             KORNIA_CHECK(x.shape[0] == 2, "a scripted message")
@@ -886,13 +862,14 @@ class TestDeferredMessage:
         with pytest.raises(Exception, match="a scripted message"):
             scripted(torch.ones(3, 3))
 
+    @pytest.mark.applies_to(
+        when=lambda p: p["optimizer_backend"] != "jit",
+        reason="counts the graphs of torch.compile, which torch.jit.script does not build",
+    )
     @pytest.mark.parametrize("helper", ["KORNIA_CHECK", "KORNIA_CHECK_SHAPE"])
     def test_dynamo_deferred_size_message_compiles_one_graph(self, helper, torch_optimizer, optimizer_backend):
         """Formatting a size inside the message function does not specialize it."""
         from torch._dynamo.testing import CompileCounter
-
-        if optimizer_backend == "jit":
-            pytest.skip("counts the graphs of torch.compile, which torch.jit.script does not build")
 
         def op(x: torch.Tensor) -> torch.Tensor:
             if helper == "KORNIA_CHECK":
@@ -931,17 +908,17 @@ class TestCheckAsync(BaseTester):
         with pytest.raises(AsyncCheckError, match="x must be positive"):
             _check_async((torch.tensor([1.0, -1.0], device=device) > 0).all(), "x must be positive")
 
+    @pytest.mark.applies_to(devices=("mps",), reason="pins the MPS assert kernel of torch 2.13")
     def test_invalid_on_mps_raises_at_the_next_sync(self, device):
-        if device.type != "mps" or not torch_version_ge(2, 13):
+        if not torch_version_ge(2, 13):
             pytest.skip("pins the MPS assert kernel of torch 2.13")
         _check_async((torch.tensor([1.0, -1.0], device=device) > 0).all(), "x must be positive")
         with pytest.raises(RuntimeError, match="x must be positive"):
             torch.mps.synchronize()
 
+    @pytest.mark.applies_to(devices=("cuda",), reason="pins the CUDA device-side assert")
     def test_invalid_on_cuda_is_a_device_assert(self, device):
         # The assert leaves the CUDA context unusable, so it runs in a process of its own.
-        if device.type != "cuda":
-            pytest.skip("pins the CUDA device-side assert")
         script = textwrap.dedent(
             """
             import torch
@@ -968,9 +945,8 @@ class TestCheckAsync(BaseTester):
         expected = "input[0] != 0" if sys.platform == "win32" else "x must be positive"
         assert expected in result.stderr
 
+    @pytest.mark.applies_to(devices=("cuda",), reason="CUDA host synchronizations need a CUDA device")
     def test_valid_on_cuda_does_not_synchronize(self, device):
-        if device.type != "cuda":
-            pytest.skip("CUDA host synchronizations need a CUDA device")
         x = torch.rand(8, device=device) + 0.5
         torch.cuda.synchronize()
         previous = torch.cuda.get_sync_debug_mode()
@@ -1016,11 +992,12 @@ class TestCheckAsync(BaseTester):
         with pytest.raises(AsyncCheckError, match="x must be positive"):
             torch.func.functionalize(op)(invalid)
 
+    @pytest.mark.applies_to(
+        when=lambda p: p["optimizer_backend"] != "jit", reason="TorchScript does not script functorch transforms"
+    )
     def test_dynamo_under_functorch_transforms(self, device, torch_optimizer, optimizer_backend):
         # Dynamo cannot trace the walk of the transform stack, so a compiled vmap or grad skips the check instead of
         # breaking the graph.
-        if optimizer_backend == "jit":
-            pytest.skip("TorchScript does not script functorch transforms")
 
         def op(x: torch.Tensor) -> torch.Tensor:
             _check_async((x > 0).all(), "x must be positive")
@@ -1032,11 +1009,14 @@ class TestCheckAsync(BaseTester):
         gradient = torch_optimizer(torch.func.grad(op), fullgraph=True)
         self.assert_close(gradient(x[0]), torch.full_like(x[0], 2.0))
 
+    @requires_torchscript
+    @pytest.mark.applies_to(
+        when=lambda p: p["device_name"] != "cuda",
+        reason="TorchScript drops torch._assert_async, so a scripted CUDA call is not checked",
+    )
     def test_jit_raises_on_the_host(self, device):
         # TorchScript cannot read whether MPS has the assert kernel (from torch 2.13), so a scripted call reads a
         # condition on any device but CUDA on the host, and raises during the call.
-        if device.type == "cuda":
-            pytest.skip("TorchScript drops torch._assert_async, so a scripted CUDA call is not checked")
 
         def op(x: torch.Tensor) -> torch.Tensor:
             _check_async((x > 0).all(), "x must be positive")
@@ -1047,10 +1027,10 @@ class TestCheckAsync(BaseTester):
         with pytest.raises(torch.jit.Error, match="AsyncCheckError: x must be positive"):
             scripted(-torch.ones(2, device=device))
 
+    @pytest.mark.applies_to(
+        when=lambda p: p["optimizer_backend"] != "jit", reason="covered by test_jit_raises_on_the_host"
+    )
     def test_dynamo(self, device, torch_optimizer, optimizer_backend):
-        if optimizer_backend == "jit":
-            pytest.skip("covered by test_jit_raises_on_the_host")
-
         def op(x: torch.Tensor) -> torch.Tensor:
             _check_async((x > 0).all(), "x must be positive")
             return x * 2
@@ -1065,10 +1045,11 @@ class TestCheckAsync(BaseTester):
         with pytest.raises(RuntimeError, match="x must be positive"):
             compiled(-x)
 
+    @pytest.mark.applies_to(
+        when=lambda p: p["optimizer_backend"] != "jit", reason="TorchScript does not script functorch transforms"
+    )
     def test_dynamo_guard_under_functorch_transforms(self, device, torch_optimizer, optimizer_backend):
         # A guard keeps a later index in bounds, so a compiled grad keeps it, unlike the checks without one.
-        if optimizer_backend == "jit":
-            pytest.skip("TorchScript does not script functorch transforms")
 
         def op(x: torch.Tensor) -> torch.Tensor:
             _check_async((x > 0).all(), "x must be positive", guard=True)

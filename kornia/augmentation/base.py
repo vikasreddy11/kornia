@@ -229,13 +229,18 @@ class _BasicAugmentationBase(nn.Module):
         p_batch: float,
         same_on_batch: bool,
     ) -> torch.Tensor:
+        # Draw in the default dtype, so a seed gives the same gate whatever the augmentation's dtype. MPS has no
+        # float64, so a float64 default draws in float32 there; that case used to raise.
+        rand_dtype = torch.get_default_dtype()
+        if rand_dtype == torch.float64 and self.device.type == "mps":
+            rand_dtype = torch.float32
         batch_prob: torch.Tensor
         if p_batch == 1:
             batch_prob = torch.ones(1, device=self.device, dtype=self.dtype)
         elif p_batch == 0:
             batch_prob = torch.zeros(1, device=self.device, dtype=self.dtype)
         else:
-            batch_prob = (torch.rand(1, device=self.device) < p_batch).to(self.dtype)
+            batch_prob = (torch.rand(1, device=self.device, dtype=rand_dtype) < p_batch).to(self.dtype)
 
         # Per-sample gate. `p` and `same_on_batch` are Python values, so these branches are
         # resolved at trace time (no graph break).
@@ -245,9 +250,9 @@ class _BasicAugmentationBase(nn.Module):
         elif p == 0:
             elem_prob = torch.zeros(batch_shape[0], device=self.device, dtype=self.dtype)
         elif same_on_batch:
-            elem_prob = (torch.rand(1, device=self.device) < p).to(self.dtype).expand(batch_shape[0])
+            elem_prob = (torch.rand(1, device=self.device, dtype=rand_dtype) < p).to(self.dtype).expand(batch_shape[0])
         else:
-            elem_prob = (torch.rand(batch_shape[0], device=self.device) < p).to(self.dtype)
+            elem_prob = (torch.rand(batch_shape[0], device=self.device, dtype=rand_dtype) < p).to(self.dtype)
 
         # Branchless combine (replaces the data-dependent `if batch_prob.sum() == 1`).
         # batch_prob is (1,) in {0, 1}: a selected batch yields elem_prob, a deselected one
@@ -517,8 +522,13 @@ class _AugmentationBase(_BasicAugmentationBase):
         output_transformed = self.apply_transform_mask(in_tensor, params, flags, transform=transform)
         output_not_transformed = self.apply_non_transform_mask(in_tensor, params, flags, transform=transform)
 
-        # An empty gate takes the transformed branch, so the mask lands on the image's canvas (#4429).
-        output = self._blend_by_prob(output_transformed, output_not_transformed, to_apply)
+        if self.p == 1.0 and self.p_batch == 1.0 and output_transformed.shape != output_not_transformed.shape:
+            # Two shapes cannot be blended: `_blend_by_prob` would read the gate back from the device to pick one of
+            # them. An always-applied resize or crop transforms every mask, so there is nothing to read.
+            output = output_transformed
+        else:
+            # An empty gate takes the transformed branch, so the mask lands on the image's canvas (#4429).
+            output = self._blend_by_prob(output_transformed, output_not_transformed, to_apply)
 
         if not self.keepdim:
             return output

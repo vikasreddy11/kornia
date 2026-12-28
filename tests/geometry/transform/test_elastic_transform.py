@@ -237,7 +237,7 @@ class TestElasticTransform(BaseTester):
             ((5, 5), torch.tensor([2.0, 8.0]), torch.tensor([16.0, 64.0])),
         ],
     )
-    def test_valid_paramters(self, device, dtype, kernel_size, sigma, alpha):
+    def test_valid_parameters(self, device, dtype, kernel_size, sigma, alpha):
         image = torch.rand(1, 4, 5, 5, device=device, dtype=dtype)
         noise = torch.rand(1, 2, 5, 5, device=device, dtype=dtype)
         if isinstance(sigma, torch.Tensor):
@@ -285,7 +285,7 @@ class TestElasticTransform(BaseTester):
         self.assert_close(output, image)
 
     @pytest.mark.parametrize("requires_grad", [True, False])
-    def test_gradcheck(self, device, dtype, requires_grad):
+    def test_gradcheck(self, device, requires_grad):
         image = torch.rand(1, 1, 3, 3, device=device, dtype=torch.float64, requires_grad=requires_grad)
         noise = torch.rand(1, 2, 3, 3, device=device, dtype=torch.float64, requires_grad=not requires_grad)
         assert self.gradcheck(

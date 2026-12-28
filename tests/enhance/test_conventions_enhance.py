@@ -24,7 +24,7 @@ import kornia
 from kornia.core.check import disable_checks, enable_checks
 from kornia.core.exceptions import BaseError, ShapeError, TypeCheckError
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 
 
 class TestEnhanceConventions(BaseTester):
@@ -81,6 +81,25 @@ class TestEnhanceConventions(BaseTester):
         std = torch.tensor([[0.5, 0.6, 0.7, 0.8]], device=device, dtype=dtype)
         normalized = kornia.enhance.normalize(data, mean, std)
         self.assert_close(kornia.enhance.denormalize(normalized, mean, std), data)
+
+    @pytest.mark.parametrize("fn_name", ["normalize", "denormalize"])
+    @pytest.mark.parametrize("wrong", ["mean", "std"])
+    @pytest.mark.parametrize(
+        "data_shape, bad_shape",
+        [
+            ((2, 1, 4, 4), (1, 3)),
+            ((1, 2, 4, 4), (2, 2)),
+        ],
+    )
+    def test_convention_normalize_and_denormalize_never_expand_shape(
+        self, fn_name, wrong, data_shape, bad_shape, device, dtype
+    ):
+        data = torch.ones(data_shape, device=device, dtype=dtype)
+        valid = torch.ones(1, device=device, dtype=dtype)
+        invalid = torch.ones(bad_shape, device=device, dtype=dtype)
+        mean, std = (invalid, valid) if wrong == "mean" else (valid, invalid)
+        with pytest.raises(ValueError, match=f"{wrong} length and number of channels do not match"):
+            getattr(kornia.enhance, fn_name)(data, mean, std)
 
     def test_convention_image_histogram_triangular_range(self, device, dtype):
         # Centers are 0.25 and 0.75; 1.1 lies outside [0, 1] and keeps its triangular weight
@@ -227,10 +246,9 @@ class TestEnhanceConventions(BaseTester):
         with pytest.raises(BaseError, match="unique"):
             kornia.enhance.integral_tensor(data, (1, -1))
 
+    @pytest.mark.applies_to(devices=("cpu",), reason="bandwidth check raises synchronously only on CPU")
     def test_convention_histogram_zero_bandwidth_is_rejected_5315(self, device, dtype):
-        if device.type != "cpu":
-            # On CUDA and MPS (torch >= 2.13) torch._assert_async raises at the next sync; CUDA then cannot recover.
-            pytest.skip("bandwidth check raises synchronously only on CPU")
+        # On CUDA and MPS (torch >= 2.13) torch._assert_async raises at the next sync; CUDA then cannot recover.
         values = torch.tensor([[0.0, 1.0]], device=device, dtype=dtype)
         bins = torch.tensor([0.0, 1.0], device=device, dtype=dtype)
         with pytest.raises(RuntimeError, match="Bandwidth must be finite"):
@@ -325,9 +343,11 @@ class TestEnhanceConventions(BaseTester):
         74, 255, 91, 173, 116, 157, 215,
     ]  # fmt: skip
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"),
+        reason="the expected levels are those of the float32 values, which half precision rounds first",
+    )
     def test_convention_equalize_matches_pil_on_continuous_input_6181(self, device, dtype):
-        if dtype in (torch.float16, torch.bfloat16):
-            pytest.skip("the expected levels are those of the float32 values, which half precision rounds first")
         image = torch.tensor(self._PIL_VALUES, device=device, dtype=dtype).repeat(33, 1)[None, None]
         expected = torch.tensor(self._PIL_EXPECTED, device=device, dtype=dtype).div(255).expand(33, 32)
         assert torch.equal(kornia.enhance.equalize(image)[0, 0], expected)
@@ -449,6 +469,7 @@ class TestEnhanceConventions(BaseTester):
         ),
     }
 
+    @requires_torchscript
     @pytest.mark.parametrize("op", sorted(_SCRIPTABLE_FLOAT_ONLY_OPS))
     def test_convention_integer_image_check_keeps_torchscript_5981(self, op, device, dtype):
         # The ops that scripted before the check still script, match eager on a float image and reject an integer one.

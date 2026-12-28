@@ -25,12 +25,103 @@ from testing.base import BaseTester, supports_bilinear_3d_grid_sample, supports_
 
 
 class TestCropAndResize3D(BaseTester):
+    @staticmethod
+    def _large_identity_volume(axis, device, dtype):
+        # The last output voxel is 257 (bfloat16) or 2049 (float16), which the image dtype cannot hold exactly.
+        length = 2050 if dtype == torch.float16 else 258
+        ramp = (torch.arange(length, device=device) % 5).to(dtype) / 4
+        volume = ramp.view(1, 1, length, 1, 1).expand(1, 1, length, 2, 3)
+        volume = torch.cat([volume, 1 - volume]).movedim(2, axis + 2).contiguous()
+        d, h, w = volume.shape[-3:]
+        box = torch.tensor(
+            [
+                [
+                    [0, 0, 0],
+                    [w - 1, 0, 0],
+                    [w - 1, h - 1, 0],
+                    [0, h - 1, 0],
+                    [0, 0, d - 1],
+                    [w - 1, 0, d - 1],
+                    [w - 1, h - 1, d - 1],
+                    [0, h - 1, d - 1],
+                ]
+            ],
+            device=device,
+            dtype=torch.float64 if dtype == torch.float64 else torch.float32,
+        )
+        return volume, box
+
+    @pytest.mark.parametrize("axis", [0, 1, 2], ids=["depth", "height", "width"])
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_large_destination_keeps_identity(self, axis, align_corners, device, dtype):
+        if not supports_nearest_3d_grid_sample(device, torch.promote_types(dtype, torch.float32)):
+            pytest.skip("nearest 3D grid_sample is unavailable for this device and dtype")
+        volume, box = self._large_identity_volume(axis, device, dtype)
+        volume.requires_grad_()
+        actual = kornia.geometry.transform.crop_and_resize3d(
+            volume, box, volume.shape[-3:], interpolation="nearest", align_corners=align_corners
+        )
+        self.assert_close(actual, volume, rtol=0, atol=0)
+        actual.sum().backward()
+        self.assert_close(volume.grad, torch.ones_like(volume), rtol=0, atol=0)
+
+        # Supplying both exact boxes already worked; generating the destination from size must agree with it.
+        with torch.no_grad():
+            explicit = kornia.geometry.transform.crop_by_boxes3d(
+                volume, box, box, interpolation="nearest", align_corners=align_corners
+            )
+        self.assert_close(actual, explicit, rtol=0, atol=0)
+
+    def test_dynamo_large_destination(self, device, dtype, torch_optimizer):
+        if not supports_nearest_3d_grid_sample(device, torch.promote_types(dtype, torch.float32)):
+            pytest.skip("nearest 3D grid_sample is unavailable for this device and dtype")
+        volume, box = self._large_identity_volume(0, device, dtype)
+        actual = torch_optimizer(kornia.geometry.transform.crop_and_resize3d)(
+            volume, box, volume.shape[-3:], interpolation="nearest"
+        )
+        self.assert_close(actual, volume, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("operation", ["resize", "boxes"])
+    def test_preserves_voxel_corners(self, device, dtype, operation):
+        """The output corners sample the eight specified source voxels, without rounding the crop matrix."""
+        volume = torch.zeros(1, 1, 16, 64, 64, device=device, dtype=dtype)
+        for z in (2, 13):
+            for y in (6, 50):
+                for x in (4, 57):
+                    volume[0, 0, z, y, x] = 1
+        box = torch.tensor(
+            [[[4, 6, 2], [57, 6, 2], [57, 50, 2], [4, 50, 2], [4, 6, 13], [57, 6, 13], [57, 50, 13], [4, 50, 13]]],
+            device=device,
+            dtype=dtype,
+        )
+        if operation == "resize":
+            actual = kornia.geometry.transform.crop_and_resize3d(volume, box, (2, 2, 2), align_corners=True)
+        else:
+            destination = torch.tensor(
+                [[[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]]],
+                device=device,
+                dtype=dtype,
+            )
+            actual = kornia.geometry.transform.crop_by_boxes3d(volume, box, destination, align_corners=True)
+        self.assert_close(actual, torch.ones(1, 1, 2, 2, 2, device=device, dtype=dtype))
+
     def test_crop(self, device, dtype):
         inp = torch.arange(0.0, 64.0, device=device, dtype=dtype).view(1, 1, 4, 4, 4)
 
         depth, height, width = 2, 2, 2
+        # The boxes are voxel coordinates, so they pin the sampling geometry regardless of
+        # align_corners: the default (False) now returns the same voxels as align_corners=True,
+        # which test_crop_batch pins for the same boxes on its first sample (#4503).
+        # Snippet used to generate expected (identical to the call under test):
+        #   inp = torch.arange(64.0).view(1, 1, 4, 4, 4)
+        #   boxes = torch.tensor([[[0, 0, 1], [3, 0, 1], [3, 2, 1], [0, 2, 1],
+        #                          [0, 0, 3], [3, 0, 3], [3, 2, 3], [0, 2, 3]]], dtype=torch.float32)
+        #   expected = kornia.geometry.transform.crop_and_resize3d(inp, boxes, (2, 2, 2))
+        # Pre-#4503 literal from the same snippet, when the 3D normalization was corner-aligned
+        # whatever flag reached grid_sample and the default path therefore resampled off-centre:
+        #   [[[[[25.1667, 27.1667], [30.5000, 32.5000]], [[46.5000, 48.5000], [51.8333, 53.8333]]]]]
         expected = torch.tensor(
-            [[[[[25.1667, 27.1667], [30.5000, 32.5000]], [[46.5000, 48.5000], [51.8333, 53.8333]]]]],
+            [[[[[16.0, 19.0], [24.0, 27.0]], [[48.0, 51.0], [56.0, 59.0]]]]],
             device=device,
             dtype=dtype,
         )
@@ -78,10 +169,18 @@ class TestCropAndResize3D(BaseTester):
     def test_gradcheck(self, device):
         img = torch.arange(0.0, 64.0, device=device, dtype=torch.float64).view(1, 1, 4, 4, 4)
 
-        boxes = torch.tensor(
-            [[[0, 0, 1], [3, 0, 1], [3, 2, 1], [0, 2, 1], [0, 0, 3], [3, 0, 3], [3, 2, 3], [0, 2, 3]]],
-            device=device,
-            dtype=torch.float64,
+        # Fractional corners on purpose. Trilinear sampling is not differentiable where a sample
+        # lands exactly on a voxel centre, and with integer corners every sample does, under either
+        # align_corners setting, so the numerical and analytical Jacobians disagree there. Before
+        # #4503 this gradcheck passed with integer corners only because the default path sampled
+        # off-centre by mistake.
+        boxes = (
+            torch.tensor(
+                [[[0, 0, 1], [3, 0, 1], [3, 2, 1], [0, 2, 1], [0, 0, 3], [3, 0, 3], [3, 2, 3], [0, 2, 3]]],
+                device=device,
+                dtype=torch.float64,
+            )
+            + 0.25
         )  # 1x8x3
 
         self.gradcheck(kornia.geometry.transform.crop_and_resize3d, (img, boxes, (4, 3, 2)))
@@ -178,14 +277,20 @@ class TestCenterCrop3D(BaseTester):
 
     def test_convention_align_corners_default_is_true(self, device, dtype):
         # center_crop3d's align_corners default is True, not merely a value that every existing
-        # test happens to pass explicitly: omitting the kwarg must equal align_corners=True and
-        # differ from align_corners=False.
+        # test happens to pass explicitly. The default is pinned on the signature, because the
+        # two settings no longer differ on an in-bounds crop: the crop box is given in voxel
+        # coordinates, so both conventions resolve it to the same voxel centres (#4503). They
+        # still differ in out-of-bounds handling only. Both must equal the plain integer slice.
+        import inspect
+
+        assert inspect.signature(kornia.geometry.transform.center_crop3d).parameters["align_corners"].default is True
         inp = torch.arange(0.0, 343.0, device=device, dtype=dtype).view(1, 1, 7, 7, 7)
         out_default = kornia.geometry.transform.center_crop3d(inp, (3, 3, 3))
         out_true = kornia.geometry.transform.center_crop3d(inp, (3, 3, 3), align_corners=True)
         out_false = kornia.geometry.transform.center_crop3d(inp, (3, 3, 3), align_corners=False)
         self.assert_close(out_default, out_true, rtol=1e-2, atol=1e-2)
-        assert not torch.allclose(out_default, out_false, atol=1e-2, rtol=1e-2)
+        self.assert_close(out_true, out_false, rtol=1e-2, atol=1e-2)
+        self.assert_close(out_false, inp[:, :, 2:5, 2:5, 2:5], rtol=1e-2, atol=1e-2)
 
 
 class TestCropByBoxes3D(BaseTester):
@@ -382,10 +487,13 @@ class TestCropByBoxes3D(BaseTester):
     def test_convention_align_corners_default_is_false(self, device, dtype):
         # crop_by_boxes3d's align_corners default is False -- every other dedicated test in
         # this class passes align_corners=True explicitly, so the default itself was never
-        # exercised until now. Also pins the docstring's "inclusive coordinates" consequence
-        # with the same fixture: the box extent (1, 1, 1)..(2, 2, 2) reproduces the exact
-        # integer-voxel slice only under align_corners=True -- the align_corners=False
-        # default interpolates instead.
+        # exercised until now. The default is pinned on the signature. The box extent
+        # (1, 1, 1)..(2, 2, 2) reproduces the exact integer-voxel slice under BOTH settings now:
+        # before #4503 the False default interpolated off-centre, because the 3D normalization
+        # was corner-aligned whatever flag reached grid_sample.
+        import inspect
+
+        assert inspect.signature(kornia.geometry.transform.crop_by_boxes3d).parameters["align_corners"].default is False
         vol = torch.arange(64.0, device=device, dtype=dtype).view(1, 1, 4, 4, 4)
         src_box = torch.tensor(
             [
@@ -426,9 +534,8 @@ class TestCropByBoxes3D(BaseTester):
         out_false = kornia.geometry.transform.crop_by_boxes3d(vol, src_box, dst_box, align_corners=False)
 
         self.assert_close(out_default, out_false, rtol=1e-2, atol=1e-2)
-        assert not torch.allclose(out_default, out_true, atol=1e-2, rtol=1e-2)
         self.assert_close(out_true, expected_slice, rtol=1e-2, atol=1e-2)
-        assert not torch.allclose(out_default, expected_slice, atol=1e-2, rtol=1e-2)
+        self.assert_close(out_default, expected_slice, rtol=1e-2, atol=1e-2)
 
     def test_convention_crop_by_transform_mat3d_direct(self, device, dtype):
         # crop_by_transform_mat3d has no direct test anywhere in this file -- it is only ever
@@ -597,14 +704,26 @@ class TestCrop3DAffineBoxes(BaseTester):
                 volume.expand(2, -1, -1, -1, -1), torch.cat([cube, skewed]), (5, 5, 5), align_corners=True
             )
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="the half-precision tolerance admits a 0.1-voxel skew of a box this size"
+    )
     @pytest.mark.parametrize("corners", [(1, 3), (4, 6)])
     def test_crop_and_resize3d_rejects_a_sub_voxel_skew_6436(self, corners, device, dtype):
-        if dtype in (torch.float16, torch.bfloat16):
-            pytest.skip("the half-precision tolerance admits a 0.1-voxel skew of a box this size")
         volume = self._coordinate_volume(device, dtype)
         skewed = self._skewed_box(device, dtype, corners, shift=0.1)
         with pytest.raises(AssertionError, match="affine map"):
             kornia.geometry.transform.crop_and_resize3d(volume, skewed, (4, 4, 4), align_corners=True)
+
+    @pytest.mark.applies_to(
+        dtypes=("float16", "bfloat16"), reason="the float32 tolerance of the other dtypes refuses this skew"
+    )
+    def test_crop_and_resize3d_keeps_the_half_tolerance_for_a_half_volume(self, device, dtype):
+        # A half volume's boxes and matrix are solved in float32, but the check keeps the tolerance of the volume
+        # dtype it had when they were rounded to it, so a box such a crop took before is still taken.
+        volume = self._coordinate_volume(device, dtype)
+        skewed = self._skewed_box(device, torch.float32, shift=0.1)
+        patch = kornia.geometry.transform.crop_and_resize3d(volume, skewed, (4, 4, 4), align_corners=True)
+        assert patch.dtype == dtype
 
     def test_crop_and_resize3d_takes_a_sheared_parallelepiped_onto_the_patch_corners_6436(self, device, dtype):
         volume = self._coordinate_volume(device, dtype)
@@ -752,6 +871,26 @@ class TestCrop3DOneVoxelAxis(BaseTester):
         out = kornia.geometry.transform.center_crop3d(volume, (1, 2, 3), interpolation="nearest")
         assert out.dtype == dtype
         self.assert_close(out, volume[..., z : z + 1, :, :])
+
+    @pytest.mark.parametrize("z", [256, 257, 2048, 2049])
+    def test_box_crops_thick_box_far_from_origin(self, z, device, dtype):
+        # A two-voxel-deep box takes the same float32 solve. Rounded to a half type, its far face at z = 257
+        # (bfloat16) or 2049 (float16) would land on the near one, a singular solve, and a box from 257 would read
+        # slices 256 and 258.
+        self._skip_without_nearest(device, dtype)
+        volume = self._slice_index_volume(z + 3, device, dtype)
+        box = self._box((0, 0, z), (2, 2, 3), device, torch.float32)
+        expected = volume[..., z : z + 2, :, :]
+
+        out = kornia.geometry.transform.crop_and_resize3d(
+            volume, box, (2, 2, 3), interpolation="nearest", align_corners=True
+        )
+        assert out.dtype == dtype
+        self.assert_close(out, expected)
+        out = kornia.geometry.transform.crop_by_boxes3d(
+            volume, box, box - box[:, :1], interpolation="nearest", align_corners=True
+        )
+        self.assert_close(out, expected)
 
     def test_thick_box_never_widens_4747(self, device, dtype, monkeypatch):
         # Computing both boxes pushes the fused solve kernel of compile(crop_by_boxes3d) past Metal's buffer limit at

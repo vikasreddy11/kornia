@@ -15,13 +15,12 @@
 # limitations under the License.
 #
 
-import sys
 
 import pytest
 import torch
 
 import kornia
-from kornia.core._compat import torch_version, torch_version_lt
+from kornia.core._compat import torch_version_lt
 from kornia.core.exceptions import BaseError, ShapeError
 from kornia.core.utils import _torch_inverse_cast
 
@@ -31,6 +30,8 @@ from testing.base import (
     BaseTester,
     dynamic_export_is_available,
     dynamo_is_available,
+    requires_torchscript,
+    torchscript_is_available,
 )
 
 
@@ -206,12 +207,11 @@ def _output_dtype_or_none(call):
         return None
 
 
+@pytest.mark.applies_to(devices=("cpu", "cuda"), reason="MPS does not support float64")
 @pytest.mark.parametrize("op_name", ["warp_affine", "warp_perspective"])
 @pytest.mark.parametrize("src_dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("matrix_dtype", [torch.float32, torch.float64, torch.int64])
 def test_empty_destination_follows_nonempty_dtype_policy(op_name, src_dtype, matrix_dtype, device):
-    if device.type == "mps":
-        pytest.skip("MPS does not support float64")
     op = getattr(kornia.geometry.transform, op_name)
     rows = 2 if op_name == "warp_affine" else 3
     src = torch.zeros(1, 3, 3, 4, device=device, dtype=src_dtype)
@@ -314,8 +314,7 @@ class TestGetPerspectiveTransform(BaseTester):
 
         assert dst_trans_src.shape == (batch_size, 3, 3)
 
-    @pytest.mark.parametrize("batch_size", [1, 5])
-    def test_crop_src_dst_type_mismatch(self, device, dtype, batch_size):
+    def test_crop_src_dst_type_mismatch(self, device, dtype):
         # generate input data
         src_h, src_w = 3, 3
         dst_h, dst_w = 3, 3
@@ -353,7 +352,13 @@ class TestGetPerspectiveTransform(BaseTester):
         # compute transform from source to target
         dst_trans_src = kornia.geometry.get_perspective_transform(points_src, points_dst)
         points_dst_hat = kornia.geometry.transform_points(dst_trans_src, points_src)
-        self.assert_close(points_dst, points_dst_hat)
+        if dtype in (torch.float16, torch.bfloat16):
+            # The solved matrix comes back rounded to the half dtype (eps / 2 per entry), and mapping a point sums three
+            # such products and divides: about 2 eps of the coordinate, which reaches 64 px, i.e. 1 ULP of 64 = 0.5 px
+            # in bfloat16. A wrong homography misses by whole pixels.
+            self.assert_close(points_dst, points_dst_hat, rtol=2 * torch.finfo(dtype).eps, atol=torch.finfo(dtype).eps)
+        else:
+            self.assert_close(points_dst, points_dst_hat)
 
     def test_hflip(self, device, dtype):
         points_src = torch.tensor([[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]], device=device, dtype=dtype)
@@ -481,6 +486,7 @@ class TestGetPerspectiveTransform(BaseTester):
         assert expected.isfinite().all()
         self.assert_close(op_optimized(points_src, points_dst), expected)
 
+    @requires_torchscript
     def test_zero_bottom_right_entry_jit_6435(self, device, dtype):
         points_src = torch.tensor(self._zero_h22_src, device=device, dtype=dtype)
         points_dst = torch.tensor(self._zero_h22_dst, device=device, dtype=dtype)
@@ -492,10 +498,12 @@ class TestGetPerspectiveTransform(BaseTester):
 
 
 class TestRotationMatrix2d(BaseTester):
+    @pytest.mark.applies_to(
+        when=lambda p: not ((p["device_name"] == "mps") and (p["dtype_name"] == "float64")),
+        reason="MPS does not support float64",
+    )
     @pytest.mark.parametrize("argument", ["center", "angle", "scale"])
     def test_dtype_mismatch_message_5662(self, argument, device, dtype):
-        if device.type == "mps" and dtype == torch.float64:
-            pytest.skip("MPS does not support float64")
         inputs = {
             "center": torch.zeros(1, 2, device=device, dtype=dtype),
             "angle": torch.zeros(1, device=device, dtype=dtype),
@@ -509,10 +517,12 @@ class TestRotationMatrix2d(BaseTester):
         for name, value in inputs.items():
             assert f"{name} {value.dtype}" in str(exc.value)
 
+    @pytest.mark.applies_to(
+        when=lambda p: not ((p["device_name"] == "mps") and (p["dtype_name"] == "float64")),
+        reason="MPS does not support float64",
+    )
     @pytest.mark.parametrize("argument", ["center", "angle", "scale"])
     def test_device_mismatch_message_5662(self, argument, device, dtype):
-        if device.type == "mps" and dtype == torch.float64:
-            pytest.skip("MPS does not support float64")
         inputs = {
             "center": torch.zeros(1, 2, device=device, dtype=dtype),
             "angle": torch.zeros(1, device=device, dtype=dtype),
@@ -604,9 +614,8 @@ class TestRotationMatrix2d(BaseTester):
     def test_convention_center_xy_order(self, device, dtype):
         # get_rotation_matrix2d's center is (x, y): using an asymmetric center (cx=3, cy=1) with 90deg
         # rotation and unit scale numerically distinguishes x-first from y-first ordering, since
-        # swapping cx/cy would flip the sign/magnitude of M[..., 0, 2] and M[..., 1, 2].
-        if dtype in (torch.float16, torch.bfloat16):
-            pytest.skip("hardcoded-literal pin only reliable at float32/float64 precision")
+        # swapping cx/cy would flip the sign/magnitude of M[..., 0, 2] and M[..., 1, 2]. Every entry is exact in
+        # float16 and bfloat16 too, whose rotation is computed in float32 and rounded once.
         # Snippet used to generate expected:
         # center = torch.tensor([[3.0, 1.0]])
         # angle = torch.tensor([90.0])
@@ -660,17 +669,20 @@ class TestWarpAffine(BaseTester):
 
         image = torch.rand(1, 2, 5, 7, device=device, dtype=dtype)
         matrix = torch.eye(2, 3, device=device, dtype=dtype)[None]
-        traced = torch.jit.trace(warp, (image, matrix), check_trace=False)
+        traced = torch.jit.trace(warp, (image, matrix), check_trace=False) if torchscript_is_available() else None
         image = image.expand(src_batch, -1, -1, -1)
         matrix = matrix.expand(transform_batch, -1, -1)
         if src_batch == transform_batch or (src_batch > 0 and transform_batch == 1):
             expected = warp(image, matrix)
-            self.assert_close(traced(image, matrix), expected)
+            self.assert_close(expected, image)  # an identity warp, one output per image
+            if traced is not None:
+                self.assert_close(traced(image, matrix), expected)
         else:
             with pytest.raises(RuntimeError):
                 warp(image, matrix)
-            with pytest.raises(RuntimeError):
-                traced(image, matrix)
+            if traced is not None:
+                with pytest.raises(RuntimeError):
+                    traced(image, matrix)
 
     def test_smoke(self, device, dtype):
         batch_size, channels, height, width = 1, 2, 3, 4
@@ -696,14 +708,9 @@ class TestWarpAffine(BaseTester):
         self.assert_close(actual, expected)
         self.assert_close(actual, literal)
 
+    @requires_torchscript
     @pytest.mark.parametrize("dsize", [(1, 4), (3, 1)])
     def test_singleton_identity_survives_tracing(self, dsize, device, dtype):
-        if dtype in (torch.float16, torch.bfloat16):
-            # ``torch.jit.trace`` hands ``F.affine_grid`` tensor sizes, and ``affine_grid_generator``
-            # has no cpu Half/BFloat16 kernel, so tracing a singleton warp raises
-            # ``NotImplementedError: "tensor_cpu" not implemented for 'Half'`` before reaching any
-            # kornia code. A non-singleton ``dsize`` traces fine at the same dtype.
-            pytest.skip("traced affine_grid has no cpu half-precision kernel")
         src = torch.arange(12.0, device=device, dtype=dtype).reshape(1, 1, 3, 4)
         affine = torch.eye(2, 3, device=device, dtype=dtype).unsqueeze(0)
         expected = kornia.geometry.warp_affine(src, affine, dsize, align_corners=True)
@@ -852,6 +859,7 @@ class TestWarpAffine(BaseTester):
 
         self.assert_close(img_a[:, :, :1, :1].squeeze(), fill_value.squeeze())
 
+    @requires_torchscript
     @pytest.mark.parametrize("align_corners", [True, False])
     @pytest.mark.parametrize("padding_mode", ["zeros", "fill"])
     def test_jit_script(self, device, dtype, align_corners, padding_mode):
@@ -869,12 +877,13 @@ class TestWarpAffine(BaseTester):
 
 
 class TestWarpPerspective(BaseTester):
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="these scales test the float32/float64 arithmetic range"
+    )
     @pytest.mark.parametrize("align_corners", [False, True])
     @pytest.mark.parametrize("scale", [1e-15, -1e-15, 1e15, -1e15])
     def test_projective_scale_invariance(self, device, dtype, align_corners, scale):
         _skip_if_mps_lacks_grid_sample_backward(device)
-        if dtype in (torch.float16, torch.bfloat16):
-            pytest.skip("these scales test the float32/float64 arithmetic range")
         if dtype == torch.float64:
             scale = (1e-110 if abs(scale) < 1 else 1e110) * (1 if scale > 0 else -1)
         image = torch.arange(36, device=device, dtype=dtype).reshape(1, 1, 6, 6) / 36
@@ -893,10 +902,12 @@ class TestWarpPerspective(BaseTester):
         # H and s*H describe the same projective map: dL/d(s*H) = (dL/dH)/s.
         self.assert_close(actual_grad * scale, reference_grad)
 
+    @requires_torchscript
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="these scales test the float32/float64 arithmetic range"
+    )
     @pytest.mark.parametrize("align_corners", [False, True])
     def test_projective_scale_invariance_under_trace(self, device, dtype, align_corners):
-        if dtype in (torch.float16, torch.bfloat16):
-            pytest.skip("these scales test the float32/float64 arithmetic range")
         image = torch.arange(36, device=device, dtype=dtype).reshape(1, 1, 6, 6) / 36
         # A zero bottom-right entry is valid: scale normalization must use the whole matrix.
         matrix = torch.tensor([[[1.0, 0.1, 0.3], [0.05, 1.0, 0.2], [0.3, 0.2, 0.0]]], device=device, dtype=dtype)
@@ -907,7 +918,7 @@ class TestWarpPerspective(BaseTester):
         traced = torch.jit.trace(warp, (image, matrix))
         expected = warp(image, matrix)
         assert expected.count_nonzero() > 0  # samples inside the image, not only padding
-        # 1e8 overflows nothing: the traced grid goes through transform_points, which leaves |w| <= 1e-8 undivided.
+        # The traced grid goes through transform_points, so it exercises direct division for every nonzero w.
         scales = [1.0, 1e8, 1e-15, -1e15] if dtype == torch.float32 else [1.0, 1e8, 1e-110, -1e110]
         batched_matrix = matrix * torch.tensor(scales, device=device, dtype=dtype).reshape(-1, 1, 1)
         actual = traced(image.expand(len(scales), -1, -1, -1), batched_matrix)
@@ -922,9 +933,10 @@ class TestWarpPerspective(BaseTester):
         )
         self.gradcheck(kornia.geometry.warp_perspective, (image, matrix, (5, 7)), requires_grad=(False, True, False))
 
+    @pytest.mark.applies_to(
+        dtypes=("float32", "float64"), reason="this translation tests the float32/float64 arithmetic range"
+    )
     def test_large_translation_preserves_unit_diagonal(self, device, dtype):
-        if dtype in (torch.float16, torch.bfloat16):
-            pytest.skip("this translation tests the float32/float64 arithmetic range")
         image = torch.ones(1, 1, 3, 3, device=device, dtype=dtype)
         matrix = torch.eye(3, device=device, dtype=dtype)[None]
         matrix[..., 0, 2] = 1e20
@@ -950,10 +962,9 @@ class TestWarpPerspective(BaseTester):
         img_a = kornia.geometry.warp_perspective(img_b, H_ab, (h_out, w_out))
         assert img_a.shape == (batch_size, channels, h_out, w_out)
 
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="MPS does not support float64")
     @pytest.mark.parametrize("size", [8, 64])
     def test_identity_float64_precision(self, device, size):
-        if device.type == "mps":
-            pytest.skip("MPS does not support float64")
         # the sampling grid is built in the input dtype, so a float64 identity warp is exact to
         # float64 roundoff like warp_affine, not to float32 grid precision
         img = torch.rand(1, 1, size, size, device=device, dtype=torch.float64)
@@ -1200,8 +1211,6 @@ class TestWarpPerspective(BaseTester):
         self.assert_close(patch_warped, expected)
 
     def test_dynamo(self, device, dtype, torch_optimizer):
-        if dtype == torch.float64 and torch_version() in {"2.0.0", "2.0.1"} and sys.platform == "linux":
-            pytest.xfail("Failing on CI on ubuntu with torch 2.0.0 for float64")
         img = torch.rand(1, 2, 3, 4, device=device, dtype=dtype)
         H_ab = kornia.core.ops.eye_like(3, img)
         args = (img, H_ab, (4, 5))
@@ -1300,6 +1309,71 @@ class TestFillValueChannels6021(BaseTester):
         assert out.shape == image.shape
         self.assert_close(out[..., :2], fill.expand(2, 3, 4, 3)[..., :2])
 
+    @pytest.mark.parametrize("op", ["warp_affine", "warp_perspective"])
+    @pytest.mark.parametrize("mode", ["bilinear", "nearest"])
+    @pytest.mark.parametrize("align_corners", [False, True])
+    @pytest.mark.parametrize("fill_kind", ["scalar", "per_channel", "per_batch", "per_pixel"])
+    def test_fill_matches_independent_channel_warps(self, op, mode, align_corners, fill_kind, device, dtype):
+        _skip_if_mps_lacks_grid_sample_backward(device)
+        image = torch.rand(2, 4, 3, 5, device=device, dtype=dtype, requires_grad=True)
+        matrix = torch.tensor(
+            [[[1.0, 0.02, 0.3], [-0.03, 0.95, -0.2], [0.02, -0.01, 1.0]]], device=device, dtype=dtype
+        ).repeat(2, 1, 1)
+        matrix[1, 0, 2] = -0.4
+        matrix[1, 1, 2] = 0.25
+        if op == "warp_affine":
+            matrix = matrix[:, :2].clone()
+        matrix.requires_grad_()
+        shape = {"scalar": (), "per_channel": (4,), "per_batch": (2, 1, 1, 1), "per_pixel": image.shape}[fill_kind]
+        fill = torch.rand(shape, device=device, dtype=dtype, requires_grad=True)
+        warp = getattr(kornia.geometry, op)
+
+        def apply(source, transform, value):
+            return warp(
+                source, transform, (3, 5), mode=mode, padding_mode="fill", align_corners=align_corners, fill_value=value
+            )
+
+        actual = apply(image, matrix, fill)
+        # Image channels are independent. Warping them separately also tests how shared fill and matrix
+        # derivatives accumulate across channels, without reproducing the mask implementation.
+        # Half warps compute in float32. Accumulate the reference derivatives there before rounding once:
+        # separate half leaves would round each channel's matrix derivative before adding the channels.
+        reference_dtype = torch.promote_types(dtype, torch.float32)
+        reference_image, reference_matrix, reference_fill = (
+            tensor.detach().to(reference_dtype).requires_grad_() for tensor in (image, matrix, fill)
+        )
+        expected_channels = []
+        for channel in range(image.shape[1]):
+            value = reference_fill
+            if fill_kind == "per_channel":
+                value = reference_fill[channel : channel + 1]
+            elif fill_kind == "per_pixel":
+                value = reference_fill[:, channel : channel + 1]
+            expected_channels.append(apply(reference_image[:, channel : channel + 1], reference_matrix, value))
+        expected = torch.cat(expected_channels, dim=1)
+        self.assert_close(actual, expected.to(dtype))
+        actual_grads = torch.autograd.grad(actual.sum(), (image, matrix, fill))
+        expected_grads = torch.autograd.grad(expected.sum(), (reference_image, reference_matrix, reference_fill))
+        for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+            self.assert_close(actual_grad, expected_grad.to(dtype))
+
+    @pytest.mark.parametrize("op", ["warp_affine", "warp_perspective"])
+    def test_fill_joint_gradcheck(self, op, device):
+        _skip_if_mps_lacks_grid_sample_backward(device)
+        image = torch.rand(1, 2, 2, 3, device=device, dtype=torch.float64)
+        matrix = torch.tensor(
+            [[[1.0, 0.02, 0.3], [-0.03, 0.95, -0.2], [0.02, -0.01, 1.0]]], device=device, dtype=torch.float64
+        )
+        if op == "warp_affine":
+            matrix = matrix[:, :2].clone()
+        fill = torch.tensor([0.2, 0.7], device=device, dtype=torch.float64)
+        warp = getattr(kornia.geometry, op)
+
+        def apply(source, transform, value):
+            return warp(source, transform, (2, 3), padding_mode="fill", fill_value=value)
+
+        self.gradcheck(apply, (image, matrix, fill))
+
     @pytest.mark.parametrize("shape", [(3, 1), (1, 2), (3, 3, 1, 1), (1, 1, 2, 2), (1, 2, 3, 1, 1)])
     @pytest.mark.parametrize("op", ["warp_affine", "warp_perspective"])
     def test_unbroadcastable_fill_raises(self, shape, op, device, dtype):
@@ -1351,6 +1425,46 @@ class TestFillValueChannels6021(BaseTester):
 
 
 class TestRemap(BaseTester):
+    @pytest.mark.parametrize("align_corners", [None, True, False])
+    def test_identity_reproduces_input(self, align_corners, device, dtype):
+        # A pixel map is normalized with the align_corners that reaches grid_sample, so the identity map returns
+        # the input under the default (None, resolved to False) and under either explicit setting.
+        height, width = 4, 4
+        image = torch.arange(16.0, device=device, dtype=dtype).view(1, 1, height, width)
+
+        pixel_grid = kornia.geometry.create_meshgrid(
+            height,
+            width,
+            normalized_coordinates=False,
+            device=device,
+            dtype=dtype,
+        )
+
+        actual = kornia.geometry.remap(
+            image,
+            pixel_grid[..., 0],
+            pixel_grid[..., 1],
+            align_corners=align_corners,
+        )
+
+        self.assert_close(actual, image)
+
+    @pytest.mark.parametrize("align_corners", [None, True, False])
+    def test_convention_one_pixel_shift_moves_one_pixel(self, align_corners, device, dtype):
+        # A pixel map offset by +1 in x reads the next column under every align_corners; the last column falls
+        # outside the image and reads the zero padding. Expected: arange(16).view(4, 4) shifted left by one column.
+        image = torch.arange(16.0, device=device, dtype=dtype).view(1, 1, 4, 4)
+        grid = kornia.geometry.create_meshgrid(4, 4, normalized_coordinates=False, device=device, dtype=dtype)
+
+        actual = kornia.geometry.remap(image, grid[..., 0] + 1.0, grid[..., 1], align_corners=align_corners)
+
+        expected = torch.tensor(
+            [[[[1.0, 2.0, 3.0, 0.0], [5.0, 6.0, 7.0, 0.0], [9.0, 10.0, 11.0, 0.0], [13.0, 14.0, 15.0, 0.0]]]],
+            device=device,
+            dtype=dtype,
+        )
+        self.assert_close(actual, expected)
+
     def test_smoke(self, device, dtype):
         height, width = 3, 4
         input_org = torch.ones(1, 1, height, width, device=device, dtype=dtype)
@@ -1367,15 +1481,6 @@ class TestRemap(BaseTester):
         actual = kornia.geometry.remap(image, pixel_grid[..., 0], pixel_grid[..., 1])
 
         self.assert_close(actual, image, atol=0.0, rtol=0.0)
-
-    def test_wart_remap_identity_pixel_map_resamples_at_default_4504(self, device, dtype):
-        # remap normalizes pixel maps with the align_corners=True mapping whatever flag it passes to
-        # grid_sample, so at the default (None, i.e. False) an identity map does not reproduce the
-        # input (#4504). Flips once the normalization follows align_corners.
-        image = torch.arange(16.0, device=device, dtype=dtype).view(1, 1, 4, 4)
-        grid = kornia.geometry.create_meshgrid(4, 4, normalized_coordinates=False, device=device, dtype=dtype)
-        self.assert_close(kornia.geometry.remap(image, grid[..., 0], grid[..., 1], align_corners=True), image)
-        assert not torch.allclose(kornia.geometry.remap(image, grid[..., 0], grid[..., 1]), image, atol=1.0)
 
     @pytest.mark.parametrize("source_empty", [False, True])
     def test_empty_maps_return_autograd_connected_output(self, source_empty, device, dtype):
@@ -1415,12 +1520,11 @@ class TestRemap(BaseTester):
         with pytest.raises(ValueError, match="expected padding_mode"):
             kornia.geometry.remap(image, map_x, map_y, padding_mode="fill")
 
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="MPS does not support float64")
     @pytest.mark.parametrize("image_dtype", [torch.float32, torch.float64])
     @pytest.mark.parametrize("map_dtype", [torch.float32, torch.float64, torch.int64])
     @pytest.mark.parametrize("normalized_coordinates", [False, True])
     def test_empty_maps_follow_nonempty_dtype_policy(self, image_dtype, map_dtype, normalized_coordinates, device):
-        if device.type == "mps":
-            pytest.skip("MPS does not support float64")
         image = torch.zeros(1, 2, 4, 5, device=device, dtype=image_dtype)
 
         def call(map_):
@@ -1544,9 +1648,7 @@ class TestRemap(BaseTester):
             requires_grad=(True, False, False, False, False, False),
         )
 
-    @pytest.mark.skip(reason="Not fully support dynamo")
     def test_dynamo(self, device, dtype, torch_optimizer):
-        # TODO: add dynamo support to create_meshgrid
         batch_size, channels, height, width = 1, 1, 3, 4
         img = torch.ones(batch_size, channels, height, width, device=device, dtype=dtype)
 
@@ -1603,13 +1705,12 @@ class TestInvertAffineTransform(BaseTester):
 class TestGetPerspectiveTransformAutocast(BaseTester):
     """A caller's autocast region does not reach get_perspective_transform (#6168)."""
 
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="CPU and CUDA autocast")
     def test_autocast_does_not_change_the_result_6168(self, device):
         # Under bfloat16 autocast the closed form ran its products in bfloat16: the homography between the corners of
         # a 640 x 480 image and four targets mapped those corners about 1.4 px off.
         if device.type == "cuda" and not torch.cuda.is_bf16_supported():
             pytest.skip("this CUDA device does not support bfloat16")
-        if device.type not in ("cpu", "cuda"):
-            pytest.skip("CPU and CUDA autocast")
         src = torch.tensor([[[0.0, 0.0], [639.0, 0.0], [639.0, 479.0], [0.0, 479.0]]], device=device)
         dst = torch.tensor([[[12.0, 7.0], [630.0, 15.0], [610.0, 470.0], [-5.0, 460.0]]], device=device)
         expected = kornia.geometry.transform.get_perspective_transform(src, dst)
@@ -1620,6 +1721,7 @@ class TestGetPerspectiveTransformAutocast(BaseTester):
         mapped = kornia.geometry.linalg.transform_points(actual, src)
         self.assert_close(mapped, dst, atol=1e-3, rtol=0)
 
+    @requires_torchscript
     def test_still_scriptable_6168(self, device, dtype):
         # TorchScript has no context managers, so a scripted call skips the autocast guard; it must keep scripting.
         src = torch.tensor([[[0.0, 0.0], [10.0, 0.0], [10.0, 8.0], [0.0, 8.0]]], device=device, dtype=dtype)
@@ -1654,6 +1756,10 @@ class TestWarpAutocast(BaseTester):
     def _warp(op_name, image, matrix):
         return getattr(kornia.geometry.transform, op_name)(image, matrix, (256, 256), align_corners=False)
 
+    @pytest.mark.applies_to(
+        when=lambda p: not ((p["device_name"] == "mps") and (p["src_dtype"] == torch.float64)),
+        reason="MPS does not support float64",
+    )
     @pytest.mark.parametrize("op_name", ["warp_affine", "warp_perspective"])
     @pytest.mark.parametrize("src_dtype", [torch.float32, torch.float64, torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
@@ -1662,8 +1768,6 @@ class TestWarpAutocast(BaseTester):
         # [0, 1] values, without a sign of it, as the output is still float32. A half image runs in float32 and got the
         # same matrix. Autocast does not cast a float64 one, so its result never changed.
         self._skip_unsupported(device, autocast_dtype)
-        if device.type == "mps" and src_dtype == torch.float64:
-            pytest.skip("MPS does not support float64")
         image, matrix = self._warp_inputs(op_name, device, src_dtype)
         expected = self._warp(op_name, image, matrix)
         with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
@@ -1708,6 +1812,7 @@ class TestWarpAutocast(BaseTester):
         actual = torch.autograd.grad(out.sum(), matrix)[0]
         self.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
 
+    @requires_torchscript
     @pytest.mark.parametrize("op_name", ["warp_affine", "warp_perspective"])
     def test_trace_in_a_region_6573(self, op_name, device):
         # Tracing takes the other grid path, F.affine_grid or transform_points, both matrix products. A trace taken in
@@ -1720,6 +1825,7 @@ class TestWarpAutocast(BaseTester):
         # A compiled or traced graph differs from eager by up to 4.1e-05, over the float32 default.
         self.assert_close(traced(image, matrix), expected, rtol=1e-3, atol=1e-3)
 
+    @requires_torchscript
     @pytest.mark.parametrize("op_name", ["warp_affine", "warp_perspective"])
     def test_still_scriptable_6573(self, op_name, device, dtype):
         # TorchScript has no context managers, so a scripted call skips the autocast guard; it must keep scripting.
@@ -1829,6 +1935,20 @@ class TestMatrixBuildersAutocast(BaseTester):
         "get_affine_matrix3d_shear",
     )
 
+    @pytest.mark.applies_to(
+        when=lambda p: not ((p["device_name"] == "mps") and (p["src_dtype"] == torch.float64)),
+        reason="MPS does not support float64",
+    )
+    @pytest.mark.applies_to(
+        when=lambda p: (
+            not (
+                p["device_name"] == "cpu"
+                and p["src_dtype"] in (torch.float16, torch.bfloat16)
+                and p["src_dtype"] != getattr(torch, p["autocast_dtype"])
+            )
+        ),
+        reason="CPU autocast rejects a half tensor of the other half dtype in torch.stack",
+    )
     @pytest.mark.parametrize("op_name", _builders)
     @pytest.mark.parametrize("src_dtype", [torch.float32, torch.float64, torch.float16, torch.bfloat16])
     @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
@@ -1837,14 +1957,6 @@ class TestMatrixBuildersAutocast(BaseTester):
         # the center of a 640 x 480 image moved its corner by about 1 px, and rotate, scale and the affine
         # augmentations warped by that matrix.
         self._skip_unsupported(device, autocast_dtype)
-        if device.type == "mps" and src_dtype == torch.float64:
-            pytest.skip("MPS does not support float64")
-        if (
-            device.type == "cpu"
-            and src_dtype in (torch.float16, torch.bfloat16)
-            and src_dtype != getattr(torch, autocast_dtype)
-        ):
-            pytest.skip("CPU autocast rejects a half tensor of the other half dtype in torch.stack")
         build, _ = self._builder(op_name, device, src_dtype)
         expected = build()
         with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
@@ -1866,16 +1978,17 @@ class TestMatrixBuildersAutocast(BaseTester):
         assert actual.dtype == torch.float32
         self.assert_close(actual, expected, rtol=0, atol=0)
 
+    @pytest.mark.applies_to(devices=("cpu", "cuda"), reason="the reference is in float64, which MPS does not support")
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "cpu" and p["center_dtype"] != getattr(torch, p["autocast_dtype"])),
+        reason="CPU autocast rejects a half tensor of the other half dtype in torch.stack",
+    )
     @pytest.mark.parametrize("op_name", ["get_affine_matrix2d", "get_affine_matrix3d"])
     @pytest.mark.parametrize("center_dtype", [torch.bfloat16, torch.float16])
     @pytest.mark.parametrize("autocast_dtype", ["bfloat16", "float16"])
     def test_float32_shear_with_half_center_in_a_region_6573(self, op_name, center_dtype, autocast_dtype, device):
         # The reverse mismatch raised under the guard, while the base ran it in the autocast dtype.
         self._skip_unsupported(device, autocast_dtype)
-        if device.type == "mps":
-            pytest.skip("the reference is in float64, which MPS does not support")
-        if device.type == "cpu" and center_dtype != getattr(torch, autocast_dtype):
-            pytest.skip("CPU autocast rejects a half tensor of the other half dtype in torch.stack")
         build = self._shear_builder(op_name, device)
         expected = build(torch.float64, torch.float64)
         with torch.autocast(device.type, dtype=getattr(torch, autocast_dtype)):
@@ -2092,13 +2205,12 @@ class TestWarpOnePixelSourceAxis6433(BaseTester):
         row = self._row(device, dtype)
         assert kornia.geometry.transform.imgwarp._pad_one_pixel_axes(row, padding_mode) is row
 
+    @pytest.mark.applies_to(devices=("cpu",), reason="the missing kernel is on the CPU")
     @pytest.mark.parametrize("padding_mode", ["border", "reflection"])
     @pytest.mark.parametrize("cached", [False, True])
     def test_cpu_float16_pixel_homography(self, padding_mode, cached, device):
         # torch 2.5.1 has no float16 CPU replication_pad2d, and the half image reaches the padding here: a hardcoded
         # float16, because no CI job runs that torch at that dtype.
-        if device.type != "cpu":
-            pytest.skip("the missing kernel is on the CPU")
         row = self._row(device, torch.float16)
         homography = torch.eye(3, device=device, dtype=torch.float16)[None]
         homography[0, 1, 2] = 0.5
@@ -2109,6 +2221,7 @@ class TestWarpOnePixelSourceAxis6433(BaseTester):
             warper.precompute_warp_grid(homography)
         self.assert_close(warper(row) if cached else warper(row, homography), row)
 
+    @requires_torchscript
     @pytest.mark.parametrize("op_name", ["warp_affine", "warp_perspective"])
     @pytest.mark.parametrize("padding_mode", ["zeros", "border", "reflection", "fill"])
     @pytest.mark.parametrize("shape", [(1, 2, 0, 4), (1, 2, 4, 0), (1, 2, 0, 0), (1, 2, 0, 1), (1, 2, 1, 0)])
@@ -2127,8 +2240,8 @@ class TestWarpOnePixelSourceAxis6433(BaseTester):
 
     @pytest.mark.skipif(not dynamic_export_is_available(), reason=DYNAMIC_EXPORT_UNAVAILABLE_REASON)
     @pytest.mark.parametrize("op_name", ["warp_affine", "warp_perspective"])
-    @pytest.mark.parametrize("padding_mode", ["zeros", "fill"])
-    @pytest.mark.parametrize("strict", [False, True])
+    # "fill" pads its source as "zeros" does, and its mask too: the strict tracer runs it alone.
+    @pytest.mark.parametrize(("padding_mode", "strict"), [("zeros", False), ("fill", False), ("fill", True)])
     def test_dynamic_export_rejects_an_empty_axis(self, op_name, padding_mode, strict, device):
         warp = getattr(kornia.geometry.transform, op_name)
         matrix = self._matrix(op_name, [0.2], [0.6], device, torch.float32)
@@ -2158,8 +2271,9 @@ class TestWarpOnePixelSourceAxis6433(BaseTester):
             def forward(self, image, transform):
                 return warp(image, transform, (3, 4), padding_mode=padding_mode)
 
-        traced = torch.jit.trace(Warp(), (torch.rand(2, 2, 5, 6, device=device), matrix), check_trace=False)
-        assert traced(source, matrix).shape == (2, 0, 3, 4)
+        if torchscript_is_available():
+            traced = torch.jit.trace(Warp(), (torch.rand(2, 2, 5, 6, device=device), matrix), check_trace=False)
+            assert traced(source, matrix).shape == (2, 0, 3, 4)
         if dynamic_export_is_available():
             dim = torch.export.Dim
             dims = {1: dim("C", min=0, max=8), 2: dim("H", min=1, max=64), 3: dim("W", min=1, max=64)}
@@ -2221,6 +2335,7 @@ class TestWarpOnePixelSourceAxis6433(BaseTester):
         matrix = torch.eye(4 if volume else 3, device=device, dtype=dtype)[None][:, :rows]
         warp(src, matrix, (1, 1, 1) if volume else (1, 4), align_corners=False)
 
+    @requires_torchscript
     @pytest.mark.parametrize("op_name", ["warp_affine", "warp_perspective"])
     @pytest.mark.parametrize("padding_mode", ["zeros", "border", "reflection", "fill"])
     def test_script(self, op_name, padding_mode, device):
@@ -2231,6 +2346,7 @@ class TestWarpOnePixelSourceAxis6433(BaseTester):
         out = scripted(row, matrix, (1, 4), padding_mode=padding_mode)
         self.assert_close(out, warp(row, matrix, (1, 4), padding_mode=padding_mode), atol=0.0, rtol=0.0)
 
+    @requires_torchscript
     @pytest.mark.parametrize("op_name", ["warp_affine", "warp_perspective"])
     @pytest.mark.parametrize("padding_mode", ["zeros", "border", "reflection", "fill"])
     @pytest.mark.parametrize(
@@ -2253,8 +2369,19 @@ class TestWarpOnePixelSourceAxis6433(BaseTester):
 
     @pytest.mark.skipif(not dynamic_export_is_available(), reason=DYNAMIC_EXPORT_UNAVAILABLE_REASON)
     @pytest.mark.parametrize("op_name", ["warp_affine", "warp_perspective"])
-    @pytest.mark.parametrize("padding_mode", ["zeros", "border", "reflection", "fill"])
-    @pytest.mark.parametrize("strict", [False, True])
+    # The strict tracer runs once per path of _pad_one_pixel_axes: "fill" pads its source as "zeros" does, and its mask
+    # too, and "border" returns the source as "reflection" does.
+    @pytest.mark.parametrize(
+        ("padding_mode", "strict"),
+        [
+            ("zeros", False),
+            ("border", False),
+            ("reflection", False),
+            ("fill", False),
+            ("fill", True),
+            ("border", True),
+        ],
+    )
     def test_dynamic_export_has_no_guard_on_the_size(self, op_name, padding_mode, strict, device):
         # A Python test of the size would be a guard of the exported program, which would reject the other side of it.
         warp = getattr(kornia.geometry.transform, op_name)

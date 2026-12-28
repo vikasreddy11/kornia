@@ -152,9 +152,8 @@ Coordinates and sizes
   ``(x, y, z)``; :func:`kornia.geometry.grid.create_meshgrid3d` produces this
   order and the ``*_pixel_coordinates3d`` conversions consume it.
   :func:`torch.nn.functional.grid_sample` reads a 3D grid as ``(x, y, z)``:
-  pass ``grid[..., [1, 2, 0]]`` and ``align_corners=True``, because the
-  normalized 3D grid is corner-aligned and has no ``align_corners`` argument
-  (`#4503 <https://github.com/kornia/kornia/issues/4503>`_).
+  pass ``grid[..., [1, 2, 0]]`` and the ``align_corners`` the grid was built
+  with.
 - Sub-pixel outputs follow the same orders: the soft-argmax functions of
   :doc:`kornia.geometry.subpix </geometry.subpix>` return ``(x, y)`` in 2D
   and ``(d, x, y)`` in 3D, and the quadratic refiners
@@ -297,10 +296,7 @@ Transformation matrices and homographies
   source→destination homography, as :class:`~kornia.geometry.ransac.RANSAC`
   and :func:`~kornia.geometry.homography.find_homography_dlt` return it, use
   :func:`~kornia.geometry.transform.warp_perspective`, or in 3D
-  :func:`~kornia.geometry.transform.warp_perspective3d` with
-  ``align_corners=True``, because its default ``align_corners=False``
-  resamples even an identity
-  (`#4503 <https://github.com/kornia/kornia/issues/4503>`_). Passed to
+  :func:`~kornia.geometry.transform.warp_perspective3d`. Passed to
   ``homography_warp`` unchanged, such a homography usually samples outside
   the source and the warp comes back mostly or entirely as zeros. To keep
   ``homography_warp``, convert a pixel source→destination homography by
@@ -355,6 +351,11 @@ with ``torch.nn.functional.interpolate``/``grid_sample``, pass
      - ``True`` (default)
    * - ``remap``
      - ``None`` (resolved to ``False`` internally)
+   * - ``warp_affine3d``, ``center_crop3d``, ``crop_by_transform_mat3d``
+     - ``True``
+   * - ``warp_perspective3d``, ``homography_warp3d``, ``affine3d``, ``rotate3d``,
+       ``crop_and_resize3d``, ``crop_by_boxes3d``
+     - ``False``
 
 The flag selects only how Kornia normalizes coordinates for ``grid_sample``
 (``True``: pixel *centers* 0 and ``size-1`` sit at ``±1``; ``False``: the outer
@@ -380,25 +381,16 @@ that should be an identity is one under both settings, and ``warp_affine`` and
 Where the two settings genuinely differ is out-of-bounds sampling, since ``±1``
 covers a slightly different extent of the source image.
 
-.. warning::
+:func:`kornia.geometry.transform.remap` with pixel maps and :class:`kornia.geometry.depth.DepthWarper`
+follow the same rule: they normalize with the ``align_corners`` they pass to ``grid_sample``, so an
+identity map or warp reproduces the input under either setting.
 
-   :func:`kornia.geometry.transform.remap` is the 2D exception left: it normalizes its
-   pixel maps with the ``align_corners=True`` convention regardless of the flag it passes
-   to ``grid_sample``, so with its default (``None``, i.e. ``False``) even an identity
-   pixel map resamples the image, by ``11.25`` on a 4x4 ``arange`` image. Pass
-   ``align_corners=True`` until this is fixed. Tracked in
-   `#4504 <https://github.com/kornia/kornia/issues/4504>`_.
-
-   The 3-D warps are the other exception. ``normal_transform_pixel3d`` and
-   ``normalize_homography3d`` take no ``align_corners`` at all, so
-   :func:`kornia.geometry.transform.warp_affine3d` and
-   :func:`kornia.geometry.transform.warp_perspective3d` normalize with the corner-aligned
-   convention whatever flag they pass to ``grid_sample``, and have the same mismatch at
-   ``align_corners=False``: an identity ``warp_perspective3d`` changes a 4x4x4 ``arange``
-   volume by up to ``55.1`` there, against roundoff at ``align_corners=True``: exactly
-   ``0`` in ``float32`` on torch 2.14 and about ``2e-6`` on torch 2.5.1. Pass
-   ``align_corners=True`` to the 3-D warps until this is fixed. Tracked in
-   `#4503 <https://github.com/kornia/kornia/issues/4503>`_.
+The 3-D warps are consistent. ``normal_transform_pixel3d``, ``normalize_homography3d``,
+``denormalize_homography3d`` and ``create_meshgrid3d`` take the same ``align_corners`` as
+their 2-D counterparts, with the same ``True`` default, and :func:`kornia.geometry.transform.warp_affine3d`,
+:func:`kornia.geometry.transform.warp_perspective3d` and
+:func:`kornia.geometry.transform.homography_warp3d` forward their own flag, so an identity
+warp reproduces the input under either setting.
 
 Bounding boxes
 --------------
@@ -419,10 +411,44 @@ Bounding boxes
     h, w = infer_bbox_shape(boxes)
     assert (h.item(), w.item()) == (2.0, 2.0)
 
+- These ``kornia.geometry.bbox`` corners are crop windows: first to last pixel
+  centre, the model of a homography between pixel grids. Annotation boxes are
+  regions instead: :class:`kornia.geometry.boxes.Boxes` stores exclusive corners,
+  ``width = x_max - x_min``, so ``to_tensor('xyxy')`` and ``compute_area`` agree
+  with torchvision and COCO, and normalized boxes round-trip
+  (`#6710 <https://github.com/kornia/kornia/issues/6710>`_). Pass
+  ``to_tensor('vertices_plus')`` to the shape and mask helpers of
+  ``kornia.geometry.bbox``, and ``to_tensor('xyxy')`` to its
+  :func:`~kornia.geometry.bbox.nms`.
+- Annotation masks use the centres of pixels or voxels. ``Boxes.to_mask``,
+  ``VideoBoxes.to_mask`` and ``Boxes3D.to_mask`` include a centre when it lies
+  inside the half-open axis-aligned bounds. For example, ``[0.5, 1.5)`` includes
+  pixel 0 and excludes pixel 1. The slice endpoints are ``ceil(bound - 0.5)``.
+  The inclusive crop helpers keep their own rules. ``bbox_to_mask`` compares
+  pixel indices directly and ``bbox_to_mask3d`` truncates the bounds.
+- :meth:`kornia.geometry.boxes.Boxes.transform_boxes` reads its matrix on pixel
+  centres, as kornia's image matrices are, and applies it to the exclusive corners
+  as ``e' = M (e - 1/2) + 1/2``: a flip of a ``W``-wide image maps ``x' = W - x``
+  and a 2x resize with ``align_corners=False`` maps ``x' = 2 x``. A matrix
+  written for box coordinates, such as ``diag(s, s, 1)`` between resolutions or a
+  normalized-to-pixel scale, needs ``T(-1/2) M T(+1/2)``; or scale the
+  ``to_tensor('xyxy')`` export instead.
+  :class:`kornia.geometry.boxes.Boxes3D` stores exclusive corners too, but its
+  ``transform_boxes`` applies the matrix to them as given.
+- The ``'vertices_plus'`` import expands the far bounds by one and scales
+  intermediate vertices proportionally along each axis, keeping corner order.
+  Use ``'vertices'`` for quadrilaterals already in the edge frame.
+- ``Boxes`` coordinates keep their dtype. The far corner of ``'xyxy_plus'``,
+  ``'xywh'`` and ``'vertices_plus'`` input rounds in the box dtype: bfloat16 has no odd
+  integers above 256 and float16 none above 2048. ``from_tensor`` raises when a
+  positive half-precision width or height rounds to zero. Import such boxes in
+  float32. This also applies to inclusive corners under video ``"bbox_xywh"``.
 - :class:`kornia.augmentation.container.AugmentationSequential` accepts three box
-  formats via ``data_keys``: ``"bbox"`` (4-corner), ``"bbox_xyxy"``, and
-  ``"bbox_xywh"``. Keypoints are ``"keypoints"``, ``(B, N, 2)`` in
-  ``(x, y)``.
+  formats via ``data_keys``: 4-corner ``(B, N, 4, 2)`` (``"bbox_edge"``,
+  ``"bbox_index"``), ``xyxy`` (``"bbox_xyxy_edge"``, ``"bbox_xyxy_index"``) and
+  ``"bbox_xywh"``. Keypoints are ``"keypoints"`` or ``"keypoints_edge"``,
+  ``(B, N, 2)`` in ``(x, y)``. The ``_edge`` and ``_index`` suffixes name the
+  frame; see *Augmentation containers* below.
 
 .. _color-conventions:
 
@@ -539,8 +565,9 @@ Augmentations
   contains :class:`kornia.augmentation.RandomElasticTransform`,
   :class:`kornia.augmentation.RandomThinPlateSpline` or
   :class:`kornia.augmentation.RandomFisheye` raises ``NotImplementedError`` on
-  a keypoint or box data key, even at ``p=0``. Elastic warps masks; the other
-  two raise on masks (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
+  a keypoint or box data key, even at ``p=0``. Elastic and fisheye warps support
+  masks. Fisheye uses nearest sampling with zero padding for masks. Thin-plate
+  spline raises on masks (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 - Intensity augmentations leave masks unchanged, except
   :class:`kornia.augmentation.RandomErasing`, which erases the same rectangle
   in the mask and fills it with ``0`` (background) whatever ``value`` fills
@@ -564,9 +591,70 @@ Augmentations
   Each entry is ``(H, W)``, ``(C, H, W)`` or ``(1, C, H, W)`` with the image's
   spatial size. Invalid lengths or shapes raise ``ValueError``. Use separate
   ``mask`` keys for multiple full-batch masks.
-- Boxes use the inclusive ``xyxy_plus`` convention of
-  :class:`kornia.geometry.boxes.Boxes` (see *Bounding boxes* above). Flips use
-  integer pixel centres: ``x' = W - 1 - x``.
+- Box and keypoint keys name their frame
+  (`#6710 <https://github.com/kornia/kornia/issues/6710>`_). The edge-frame keys
+  ``"bbox_xyxy_edge"``, ``"bbox_edge"``, ``"bbox_xywh"`` and ``"keypoints_edge"``
+  read COCO and torchvision coordinates, pixel ``i`` spanning ``[i, i + 1)``,
+  so ``(0, 0, W, H)`` under ``"bbox_xywh"`` covers the whole image. In the
+  pixel-centre frame of ``"bbox_xyxy_index"``, ``"bbox_index"`` and ``"keypoints"``,
+  pixel centres are at integer coordinates. Fractional coordinates are valid in
+  both frames. A :class:`kornia.geometry.boxes.Boxes` object always uses edges
+  and a :class:`kornia.geometry.keypoints.Keypoints` object uses pixel centres.
+
+  The following examples use a 64-pixel image and ``align_corners=False`` for resize.
+
+  ==========================  =======================  ====================
+  Box ``[10, 30)``, 64 px     ``"bbox_xyxy_edge"``     ``"bbox_xyxy_index"``
+  ==========================  =======================  ====================
+  ``RandomHorizontalFlip``    ``[34, 54)``             ``[33, 53)``
+  ``Resize`` 2x               ``[20, 60)``             ``[20.5, 60.5)``
+  ``RandomMosaic`` window     ``[0, W]``               ``[-0.5, W - 0.5]``
+  ==========================  =======================  ====================
+
+  Edge keypoints use the same matrix conversion as boxes. Integer box tensors
+  and integer ``"keypoints_edge"`` tensors return floating-point coordinates
+  even under autocast. For precise
+  large-image transforms, use float32 images and annotations. A bfloat16
+  image of width 640 already rounds the flip matrix's translation from 639
+  to 640 before the container applies it to annotations.
+
+  For padded tensors, use a frame-named key. A zero width or height marks a
+  missing annotation and every transform returns zeros for that row. This also
+  applies to non-video ``"bbox_xywh"`` tensors in the container. Standalone
+  Mosaic keeps the older ``"bbox_xywh"`` import and can return a skipped
+  zero-width row unchanged. For padded video corners, use ``"bbox_edge"`` or
+  ``"bbox_index"``. Video ``"bbox_xywh"`` reads inclusive corners, so an all-zero
+  row denotes a pixel at the origin. Bare keys also read zeros as coordinates.
+- Migrating bare box keys in ``AugmentationSequential`` and ``RandomMosaic``
+
+  - In the container, ``"bbox_xyxy"`` and ``"bbox"`` use the frame and region
+    rules of ``"bbox_xyxy_index"`` and ``"bbox_index"``. If you already subtract
+    0.5 from edge coordinates before the container and add it back afterwards,
+    keep those shifts with the index keys or remove both shifts with the edge keys.
+  - Standalone ``RandomMosaic`` keeps the historical edge frame for bare keys.
+    Use ``"bbox_xyxy_edge"`` or ``"bbox_edge"`` to keep that frame when moving the
+    operation into a container. Both entry points agree on the four frame-named
+    box keys. Selected tensor boxes with zero width or height after clipping
+    export as zeros, even if they already had zero extent inside the window.
+  - :class:`~kornia.augmentation.BoxFrameWarning` warns once per bare key and
+    separately about mixed frames. Keep mixed keys when the inputs really do
+    use different coordinates. If your points share the edge frame of your
+    boxes, use ``"keypoints_edge"``.
+  - A four-corner tensor keeps its shape, but its output is the axis-aligned
+    enclosure. Pass a ``Boxes`` object to preserve a rotated quadrilateral.
+
+  .. code-block:: python
+
+     import torch
+     import kornia.augmentation as K
+
+     image = torch.zeros(1, 3, 64, 64)
+     box = torch.tensor([[[10., 12., 30., 40.]]])
+     flip = K.RandomHorizontalFlip(p=1.)
+     index = K.AugmentationSequential(flip, data_keys=["input", "bbox_xyxy_index"])
+     edge = K.AugmentationSequential(flip, data_keys=["input", "bbox_xyxy_edge"])
+     torch.testing.assert_close(index(image, box - 0.5)[1] + 0.5, edge(image, box)[1])
+
 - Nested ``AugmentationSequential`` children contribute matrices from the
   current call under their own matrix mode. Plain ``ImageSequential`` children
   contribute their geometric operations in ``silent`` mode, including repeated
@@ -575,6 +663,13 @@ Augmentations
 - Dictionary keys match a data-key name exactly or before an ``_``/``-``
   suffix, the longest match winning. Unrecognized keys are returned unchanged
   as metadata, and the caller's dictionary is not modified.
+
+  When upgrading, check field names that used ``_edge`` or ``_index`` as a
+  label. The new names take precedence even with another suffix. For example,
+  ``bbox_xyxy_edge-left`` used to match ``bbox_xyxy`` and now matches
+  ``bbox_xyxy_edge``. To keep pixel-centre coordinates, rename the field to
+  ``bbox_xyxy_index-left``. For points, use ``keypoints-left`` to keep
+  pixel-centre coordinates.
 - A positive ``degrees`` turns the displayed image counter-clockwise with
   :class:`kornia.augmentation.RandomRotation`, matching
   :func:`kornia.geometry.transform.rotate`, and clockwise with
@@ -973,7 +1068,7 @@ What the families take:
 - :func:`~kornia.losses.kl_div_loss_2d` and :func:`~kornia.losses.js_div_loss_2d` take probabilities: every
   ``(b, n)`` slice of a ``(B, N, H, W)`` input is a distribution over ``H x W``.
 - The losses on the segmentation page take raw logits (see `Dense-prediction losses`_) and
-  :class:`~kornia.losses.HausdorffERLoss` takes probabilities; the mutual-information losses take intensities of any
+  the Hausdorff losses take probabilities; the mutual-information losses take intensities of any
   range, which they normalise per signal: per channel of each sample for an image batch.
 
 Where a function takes ``reduction``, the names are torch's: ``'none'``, ``'mean'`` and ``'sum'``. What is averaged or
@@ -994,7 +1089,8 @@ string outside a function's vocabulary raises, ``BaseError`` from the robust los
      - one value per element, in the shape of the prediction
    * - :func:`~kornia.losses.ssim_loss`, :func:`~kornia.losses.ssim3d_loss`, :class:`~kornia.losses.MS_SSIMLoss`,
        :func:`~kornia.losses.kl_div_loss_2d`, :func:`~kornia.losses.js_div_loss_2d`,
-       :class:`~kornia.losses.HausdorffERLoss`, :class:`~kornia.losses.HausdorffERLoss3D`,
+       :class:`~kornia.losses.HausdorffDTLoss`, :class:`~kornia.losses.HausdorffERLoss`,
+       :class:`~kornia.losses.HausdorffERLoss3D`,
        :func:`~kornia.metrics.aepe`, :func:`~kornia.metrics.mean_absolute_disparity_error` and the other disparity
        metrics
      - ``'mean'``
@@ -1074,7 +1170,8 @@ as the target.
 :func:`~kornia.metrics.mean_average_precision` never scores class 0, which its ``n_classes`` still counts. Keep the
 background at label 0 when porting a label map: moving it changes both results. ``focal_loss`` with ``alpha=None``,
 :func:`~kornia.losses.dice_loss`, :func:`~kornia.losses.tversky_loss`, :func:`~kornia.losses.lovasz_softmax_loss` and
-:class:`~kornia.losses.HausdorffERLoss` treat class 0 like every other class.
+:class:`~kornia.losses.HausdorffERLoss` treat class 0 like every other class, as does
+:class:`~kornia.losses.HausdorffDTLoss` with multiple prediction channels.
 
 With ``alpha=None`` and ``gamma=0``, the target slice of :func:`~kornia.losses.focal_loss` is the cross entropy, but
 its ``'mean'`` is not that of :func:`~torch.nn.functional.cross_entropy`. It divides the sum by every element of the
@@ -1304,10 +1401,9 @@ The learned models in ``kornia.feature`` that take a ``pretrained`` flag (``Hard
 ``SOSNet``, ``TFeat``, ``OriNet``, ``LAFAffNetShapeEstimator``, ``KeyNet``, ``KeyNetDetector``, ``DeFMO``,
 ``SOLD2``, ``SOLD2_detector``) default to their pretrained weights, downloaded on first use. ``KeyNetDetector`` puts
 only its ``KeyNet`` network in evaluation mode: the detector itself stays in training mode, and an ``ori_module`` or
-``aff_module`` you pass keeps its own mode. ``DISK``, ``DeDoDe``, ``ALIKED`` and ``XFeat`` build their learned
-weights at random in their constructor and load them with ``from_pretrained``. ``DeDoDe`` with its default ``G``
-descriptor also downloads a frozen, pretrained DINOv2 backbone in its constructor, and ``DeDoDe.detect`` and
-``describe`` switch the model to evaluation mode themselves. ``LoFTR(pretrained=None)`` and
+``aff_module`` you pass keeps its own mode. ``DISK``, ``DeDoDe``, ``ALIKED``, ``XFeat`` and ``CLIDD`` build their
+learned weights at random in their constructor and load them with ``from_pretrained``. ``DeDoDe`` with its default ``G``
+descriptor also downloads a frozen, pretrained DINOv2 backbone in its constructor. ``LoFTR(pretrained=None)`` and
 ``LightGlue(features=None)`` are random. Until ``.eval()`` is called, a random ``LoFTR`` runs its supervised training
 branch, which raises without ground-truth matches. See :ref:`pretrained-models-conventions` for the shared mode rule.
 
@@ -1421,8 +1517,9 @@ Quick self-review for generated code, most common first:
 12. Quaternions constructed in XYZW order — Kornia uses WXYZ.
 13. Expecting hue in ``[0, 360]`` or ``[0, 1]`` — ``rgb_to_hsv`` returns
     radians ``[0, 2π)``.
-14. Wrong ``data_keys`` box format — ``"bbox"`` means 4-corner ``(B, N, 4, 2)``;
-    use ``"bbox_xyxy"``/``"bbox_xywh"`` for coordinate formats.
+14. Wrong ``data_keys`` box format or frame — the ``"bbox"`` keys mean 4-corner
+    ``(B, N, 4, 2)``; COCO and torchvision boxes go under ``"bbox_xyxy_edge"`` or
+    ``"bbox_xywh"``, and keypoints of the same file under ``"keypoints_edge"``.
 15. Assuming one rotation direction across the augmentations — a positive
     ``degrees`` on ``RandomAffine`` turns the image clockwise, on
     ``RandomRotation`` counter-clockwise.

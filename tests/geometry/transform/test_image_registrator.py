@@ -205,9 +205,6 @@ class TestImageRegistrator(BaseTester):
         assert ir is not None
 
     @pytest.mark.slow
-    @pytest.mark.xfail(
-        torch_version() in {"2.0.0", "2.0.1", "2.1.2", "2.2.2", "2.4.0"}, reason="failing at some 2.x torch"
-    )
     def test_registration_toy(self, device, dtype):
         ch, height, width = 3, 16, 18
         homography = torch.eye(3, device=device, dtype=dtype)[None]
@@ -420,6 +417,70 @@ class TestConventionsImageRegistrator(BaseTester):
         model = ir.register(src, dst).detach()
         return ir, model, src, dst
 
+    @pytest.mark.parametrize("model_type", ["translation", "homography"])
+    @pytest.mark.parametrize("pyramid_levels", [1, 2])
+    @pytest.mark.parametrize("network_output", [False, True])
+    def test_register_preserves_input_graphs(self, device, dtype, model_type, pyramid_levels, network_output):
+        sampled = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+        self._skip_without_kernels(device, sampled)
+        src_leaf = self._scene(0.0, 0.0, device, dtype).clamp(0, 1).requires_grad_()
+        dst_leaf = self._scene(3.0, -1.5, device, dtype).clamp(0, 1).requires_grad_()
+        src = src_leaf.sigmoid() if network_output else src_leaf
+        dst = dst_leaf.sigmoid() if network_output else dst_leaf
+        src_leaf.grad = torch.full_like(src_leaf, 0.25)
+        dst_leaf.grad = torch.full_like(dst_leaf, -0.5)
+
+        kwargs = {"num_iterations": 3, "pyramid_levels": pyramid_levels, "tolerance": 0.0}
+        reference = ImageRegistrator(model_type, **kwargs).to(device, dtype)
+        expected = reference.register(src.detach(), dst.detach())
+        registrator = ImageRegistrator(model_type, **kwargs).to(device, dtype)
+        # The second backward used to revisit the freed sigmoid or pyramid graph. A single-level leaf call ran,
+        # but accumulated registration gradients in the images even though only transform parameters are optimized.
+        actual = registrator.register(src, dst)
+        exact = {"rtol": 0.0, "atol": 0.0} if device.type == "cpu" else {}
+        self.assert_close(actual, expected, **exact)
+        assert actual.isfinite().all()
+        assert actual[0, :2, 2].count_nonzero() > 0
+        self.assert_close(src_leaf.grad, torch.full_like(src_leaf, 0.25), rtol=0, atol=0)
+        self.assert_close(dst_leaf.grad, torch.full_like(dst_leaf, -0.5), rtol=0, atol=0)
+
+        # Registration must leave both producer graphs usable by the caller's own subsequent loss. The reference
+        # is an independent PyTorch graph, including its native half-precision sigmoid backward rounding.
+        src_reference = src_leaf.detach().clone().requires_grad_()
+        dst_reference = dst_leaf.detach().clone().requires_grad_()
+        ref_src = src_reference.sigmoid() if network_output else src_reference
+        ref_dst = dst_reference.sigmoid() if network_output else dst_reference
+        expected_src_grad, expected_dst_grad = torch.autograd.grad(
+            ref_src.sum() + ref_dst.sum(), (src_reference, dst_reference)
+        )
+        (src.sum() + dst.sum()).backward()
+        self.assert_close(src_leaf.grad, expected_src_grad + 0.25)
+        self.assert_close(dst_leaf.grad, expected_dst_grad - 0.5)
+
+    @pytest.mark.parametrize("model_type", ["translation", "homography"])
+    def test_register_with_frozen_model_preserves_input_graphs(self, device, dtype, model_type):
+        sampled = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+        self._skip_without_kernels(device, sampled)
+        src = self._scene(0.0, 0.0, device, dtype).clamp(0, 1).requires_grad_()
+        dst = self._scene(3.0, -1.5, device, dtype).clamp(0, 1).requires_grad_()
+        src.grad = torch.full_like(src, 0.25)
+        dst.grad = torch.full_like(dst, -0.5)
+        registrator = ImageRegistrator(model_type, num_iterations=3, pyramid_levels=2, tolerance=0.0).to(device, dtype)
+        registrator.model.requires_grad_(False)
+
+        actual, intermediate = registrator.register(src, dst, output_intermediate_models=True)
+
+        expected = torch.eye(3, device=device, dtype=dtype)[None]
+        self.assert_close(actual, expected, rtol=0, atol=0)
+        assert len(intermediate) == 2
+        for model in intermediate:
+            self.assert_close(model, expected, rtol=0, atol=0)
+        self.assert_close(src.grad, torch.full_like(src, 0.25), rtol=0, atol=0)
+        self.assert_close(dst.grad, torch.full_like(dst, -0.5), rtol=0, atol=0)
+        (src.sum() + dst.sum()).backward()
+        self.assert_close(src.grad, torch.full_like(src, 1.25), rtol=0, atol=0)
+        self.assert_close(dst.grad, torch.full_like(dst, 0.5), rtol=0, atol=0)
+
     def test_convention_image_registrator_model_maps_dst_to_src(self, device, dtype):
         # register(src, dst) returns the (1, 3, 3) model that maps destination coordinates to source coordinates
         # (homography_warp's src_homo_dst: a pull warp), in normalised [-1, 1] coordinates with align_corners=False.
@@ -505,6 +566,7 @@ class TestConventionsImageRegistrator(BaseTester):
         with pytest.raises(ValueError):
             ir.register(dst.expand(1, 3, -1, -1), dst)
 
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="float16/bfloat16 registration")
     @pytest.mark.parametrize("resize", [False, True])
     @pytest.mark.parametrize("model_type", ["similarity", "homography"])
     def test_convention_image_registrator_optimizes_half_in_float32(self, device, dtype, model_type, resize):
@@ -513,8 +575,6 @@ class TestConventionsImageRegistrator(BaseTester):
         # and raised in linalg.inv on CUDA. A half model is optimized in float32 and handed back in its own dtype, so
         # it ends where a float32 registration of the same half images does. With allow_shape_mismatch=True that
         # includes the resize of src_img, which runs in float32 as well.
-        if dtype not in (torch.float16, torch.bfloat16):
-            pytest.skip("float16/bfloat16 registration")
         self._skip_without_kernels(device, torch.float32)  # register() samples half images in float32
         src = self._scene(0.0, 0.0, device, dtype)
         dst = self._scene(3.0, -1.5, device, dtype)
@@ -537,13 +597,12 @@ class TestConventionsImageRegistrator(BaseTester):
             self.assert_close(parameter, expected_parameters[name].to(dtype), **exact)
         self.assert_close(actual, expected.to(dtype))
 
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="float16/bfloat16 registration")
     @pytest.mark.parametrize("model_is_half", [True, False])
     @pytest.mark.parametrize("other", ["float32", "other half"])
     def test_convention_image_registrator_warps_mixed_dtypes(self, device, dtype, model_is_half, other):
         # register() optimizes a half model or image in float32, so a model and images of different dtypes, one of
         # them half, register; the warps then sample such a pair in float32 as well and return the image's dtype.
-        if dtype not in (torch.float16, torch.bfloat16):
-            pytest.skip("float16/bfloat16 registration")
         self._skip_without_kernels(device, torch.float32)  # register() and these warps sample in float32
         other_half = torch.bfloat16 if dtype == torch.float16 else torch.float16
         other_dtype = torch.float32 if other == "float32" else other_half
@@ -562,12 +621,11 @@ class TestConventionsImageRegistrator(BaseTester):
         self.assert_close(ir.warp_src_into_dst(src).detach(), expected_src_to_dst, **exact)
         self.assert_close(ir.warp_dst_into_src(dst).detach(), expected_dst_to_src, **exact)
 
+    @pytest.mark.applies_to(dtypes=("float16", "bfloat16"), reason="float16/bfloat16 registration")
     def test_convention_image_registrator_failed_setup_keeps_model_dtype(self, device, dtype, monkeypatch):
         # register() promotes a half model and images to float32 only inside the region that gives the model's tensors
         # their dtype back, so an error while it prepares the images, such as running out of memory in the float32
         # copy of src_img, leaves the model in its own dtype.
-        if dtype not in (torch.float16, torch.bfloat16):
-            pytest.skip("float16/bfloat16 registration")
         src = self._scene(0.0, 0.0, device, dtype)
         ir = ImageRegistrator("similarity", num_iterations=1, pyramid_levels=1).to(device, dtype)
         to_float = torch.Tensor.float

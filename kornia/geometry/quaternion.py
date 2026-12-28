@@ -50,7 +50,7 @@ import torch
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK_TYPE
-from kornia.core.utils import _symmetric_eigenvector
+from kornia.core.utils import _deepcopy_module_state, _symmetric_eigenvector
 from kornia.geometry.conversions import (
     axis_angle_to_quaternion,
     euler_from_quaternion,
@@ -105,6 +105,9 @@ class Quaternion(nn.Module):
           an enclosing module's device and dtype conversions. Construction preserves the input tensor and its
           autograd history. ``Quaternion.to()`` returns a new quaternion; enclosing module conversions update the
           existing module's state.
+        - ``copy.deepcopy`` holds data with autograd history as a new leaf that keeps ``requires_grad``, still a
+          buffer, like ``torch.save`` and ``torch.load``: no gradient flows from the copy back to the original's
+          inputs. torch cannot deep-copy such a tensor itself.
         - Below a norm of ``1e-12``, ``matrix()`` and ``slerp`` read ``q`` through the norm floor of
           :func:`~kornia.geometry.conversions.normalize_quaternion`, so they do not give the rotation of its
           direction, and the zero quaternion's ``matrix()`` is the identity.
@@ -139,6 +142,9 @@ class Quaternion(nn.Module):
                 [0., 0., 0.]])
 
     """
+
+    # Autograd history cannot be deep-copied, so a deep copy holds that state as new leaves.
+    __deepcopy__ = _deepcopy_module_state
 
     _data: Union[torch.Tensor, nn.Parameter]
 
@@ -373,7 +379,8 @@ class Quaternion(nn.Module):
         t_ = torch.as_tensor(t, dtype=scale.dtype, device=scale.device)
         k = t_.detach().round()
         sin_t_pi = (1.0 - 2.0 * k.remainder(2.0)) * torch.sin(pi * (t_ - k))
-        on_cut = is_real & (w < 0) & (sin_t_pi != 0)
+        # At integer t the added value is zero, but its derivative with respect to t is not.
+        on_cut = is_real & (w < 0)
         vec_x = vec[..., :1]
         vec = torch.cat((torch.where(on_cut, vec_x + scale * sin_t_pi, vec_x), vec[..., 1:]), -1)
         return Quaternion(torch.cat((scale * (t * theta).cos(), vec), -1))
@@ -826,14 +833,16 @@ def average_quaternions(Q: "Quaternion", w: Optional[torch.Tensor] = None) -> "Q
             w = w.squeeze(-1)
         elif w.shape != (M,):
             raise ValueError(f"weights shape {tuple(w.shape)} must be ({M},) or ({M}, 1)")
-        w = w.to(data.device, dtype=data.dtype)
+        # Individual inlier counts can fit in float16 while their sum overflows, zeroing every weight.
+        w = w.to(data.device, dtype=torch.promote_types(data.dtype, torch.float32))
         if bool((w < 0).any()):
             raise ValueError("weights must be non-negative")
         w_sum = w.sum()
         if bool(w_sum == 0):
             raise ValueError("weights must not all be zero")
-        w = w / w_sum
-        A = data.T @ torch.diag(w) @ data
+        w = (w / w_sum).to(data.dtype)
+        # Scale the four rows directly: materializing diag(w) would need M x M storage.
+        A = (data.T * w) @ data
 
     orig_dtype = A.dtype
     if A.dtype in (torch.float16, torch.bfloat16):

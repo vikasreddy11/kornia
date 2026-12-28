@@ -21,10 +21,28 @@ from typing import Union
 import pytest
 import torch
 from torch.nn import Parameter
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from kornia.geometry.quaternion import Quaternion, average_quaternions
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available
+from testing.base import (
+    DYNAMO_UNAVAILABLE_REASON,
+    BaseTester,
+    assert_deepcopy_copies_state_as_leaves,
+    dynamo_is_available,
+)
+
+
+def _quaternion_arithmetic_tol(dtype: torch.dtype) -> dict:
+    """Return the tolerance of a short chain of Quaternion products and powers, which run in the data dtype.
+
+    A product rounds each of its sums of four products and a power its norm, angle, sine and cosine, so in float16 and
+    bfloat16 such a chain is a few eps off on unit-norm entries (up to 3 eps over 5000 random quaternions); 4 eps
+    absolute holds that, while a wrong sign or factor misses by a sizeable fraction of 1. Other dtypes get no override.
+    """
+    if dtype in (torch.float16, torch.bfloat16):
+        return {"rtol": 0.0, "atol": 4 * torch.finfo(dtype).eps}
+    return {}
 
 
 class TestQuaternion(BaseTester):
@@ -44,7 +62,7 @@ class TestQuaternion(BaseTester):
         self.assert_close(q.scalar, q_data[..., 0])
         self.assert_close(q.vec, q_data[..., 1:])
 
-    def test_from_coeffs_integer_and_types(self, device: torch.device, dtype: torch.dtype) -> None:
+    def test_from_coeffs_integer_and_types(self) -> None:
         # 1. Normal Python float coefficients produce (4,)
         q_float = Quaternion.from_coeffs(1.0, 0.0, 0.0, 0.0)
         assert q_float.data.is_floating_point()
@@ -106,7 +124,7 @@ class TestQuaternion(BaseTester):
         assert isinstance(q2, Quaternion)
         self.assert_close(q1, q2)
 
-    def test_init_fail(self, device, dtype):
+    def test_init_fail(self):
         with pytest.raises(TypeError):
             _ = Quaternion("q")
 
@@ -214,13 +232,14 @@ class TestQuaternion(BaseTester):
     def test_pow(self, device, dtype, batch_size):
         q = Quaternion.random(batch_size, device, dtype)
         q1 = Quaternion.identity(batch_size, device, dtype)
-        self.assert_close(q**0, q1)
-        self.assert_close(q**1, q)
-        self.assert_close(q**2, q * q)
-        self.assert_close(q**-1, q.inv())
-        self.assert_close((q**0.5) * (q**0.5), q)
-        self.assert_close((q1**1), q1)
-        self.assert_close((q1**2), q1)
+        tol = _quaternion_arithmetic_tol(dtype)
+        self.assert_close(q**0, q1, **tol)
+        self.assert_close(q**1, q, **tol)
+        self.assert_close(q**2, q * q, **tol)
+        self.assert_close(q**-1, q.inv(), **tol)
+        self.assert_close((q**0.5) * (q**0.5), q, **tol)
+        self.assert_close((q1**1), q1, **tol)
+        self.assert_close((q1**2), q1, **tol)
 
     def test_pow_non_unit(self, device, dtype):
         # issue #4926: q**t keeps the norm, |q**t| == |q|**t, so it agrees with * and inv() for non-unit q
@@ -289,6 +308,45 @@ class TestQuaternion(BaseTester):
         (q**t).data[0, 1].backward()
         self.assert_close(t.grad, torch.tensor(2.0**0.5 * math.log(2.0), device=device, dtype=dtype))
 
+    @pytest.mark.parametrize(
+        "exponent,expected",
+        [
+            (-1.0, [-math.pi, -math.pi / 2]),
+            (0.0, [math.pi, math.pi]),
+            (1.0, [-math.pi, -2 * math.pi]),
+            (2.0, [math.pi, 4 * math.pi]),
+        ],
+    )
+    @pytest.mark.parametrize("batched_exponent", [False, True])
+    def test_pow_integer_tensor_exponent_gradient(self, device, dtype, exponent, expected, batched_exponent):
+        # On the chosen e_x branch, x(t) = |q|**t sin(pi*t), so at an integer k:
+        # dx/dt = |q|**k pi (-1)**k, even though the forward vector is exactly zero.
+        q = Quaternion(torch.tensor([[-1.0, 0.0, 0.0, 0.0], [-2.0, 0.0, 0.0, 0.0]], device=device, dtype=dtype))
+        shape = (2, 1) if batched_exponent else ()
+        t = torch.full(shape, exponent, device=device, dtype=dtype, requires_grad=True)
+        result = q**t
+        assert torch.equal(result.vec, torch.zeros_like(result.vec))
+        result.vec[..., 0].sum().backward()
+        reference = torch.tensor(expected, device=device, dtype=dtype)
+        self.assert_close(t.grad, reference[:, None] if batched_exponent else reference.sum())
+
+    @pytest.mark.parametrize("exponent", [-1.0, 0.0, 1.0, 2.0])
+    def test_pow_integer_exponent_gradcheck(self, device, exponent):
+        q = Quaternion(torch.tensor([[-1.0, 0.0, 0.0, 0.0], [-2.0, 0.0, 0.0, 0.0]], device=device, dtype=torch.float64))
+        t = torch.full((2, 1), exponent, device=device, dtype=torch.float64, requires_grad=True)
+        self.gradcheck(lambda power: (q**power).data, (t,))
+
+    def test_dynamo_pow_integer_tensor_exponent_gradient(self, device, dtype, torch_optimizer):
+        def power(data, exponent):
+            # Explicit method dispatch avoids Dynamo treating q ** tensor as Tensor.pow.
+            return Quaternion(data).__pow__(exponent).data
+
+        data = torch.tensor([-1.0, 0.0, 0.0, 0.0], device=device, dtype=dtype)
+        t = torch.tensor(1.0, device=device, dtype=dtype, requires_grad=True)
+        result = torch_optimizer(power, fullgraph=True)(data, t)
+        result[1].backward()
+        self.assert_close(t.grad, torch.tensor(-math.pi, device=device, dtype=dtype))
+
     @pytest.mark.parametrize("t", [-1.0, 0.5, 2.0])
     def test_pow_gradcheck(self, device, t):
         # the first quaternion lies on the real axis, where the vector part has zero norm; the last is pure imaginary
@@ -356,13 +414,17 @@ class TestQuaternion(BaseTester):
     def test_quaternion_scalar_multiplication(self, device, dtype, batch_size):
         """Test scalar multiplication for issue #3101."""
         # Create a quaternion with parameters to test gradient flow
-        q_data = torch.tensor([1.0, 0.0, 0.0, 0.0], device=device, dtype=dtype, requires_grad=True)
-        q = Quaternion(Parameter(q_data))
+        q_data = torch.tensor([1.0, 0.0, 0.0, 0.0], device=device, dtype=dtype)
+        if batch_size is not None:
+            q_data = q_data.repeat(batch_size, 1)
+        q = Quaternion(Parameter(q_data))  # the Parameter is the leaf that requires grad
 
         # This should not raise a TypeError
         result = q * q * 5
 
         # Verify the result has proper gradient tracking
+        assert result.data.shape == q_data.shape
+        self.assert_close(result.data, 5 * q_data)
         assert result.data.requires_grad
 
         # Backward pass should work
@@ -400,7 +462,7 @@ class TestQuaternion(BaseTester):
     def test_inverse(self, device, dtype, batch_size):
         q1 = Quaternion.random(batch_size, device, dtype)
         q2 = Quaternion.identity(batch_size, device, dtype)
-        self.assert_close(q1 * q1.inv(), q2, rtol=1e-4, atol=1e-4)
+        self.assert_close(q1 * q1.inv(), q2, **(_quaternion_arithmetic_tol(dtype) or {"rtol": 1e-4, "atol": 1e-4}))
 
     @pytest.mark.parametrize("batch_size", [None, 1, 2, 5])
     def test_conjugate(self, device, dtype, batch_size):
@@ -469,17 +531,22 @@ class TestQuaternion(BaseTester):
     @pytest.mark.parametrize("batch_size", [None, 1, 2, 5])
     def test_axis_angle(self, device, dtype, batch_size):
         q1 = Quaternion.random(batch_size, device, dtype)
-        angle = 2 * q1.scalar.arccos()[..., None]
-        axis = q1.vec / (angle / 2).sin()
-        axis_angle = axis * angle
+        # The reference axis-angle vector is derived in float64 from the stored coefficients, so that only the
+        # conversion under test runs in the dtype: arccos near w = 1 amplifies a half-precision rounding of w. A
+        # half-precision random quaternion is unit norm only to about eps, and axis = vec / sin(angle / 2) inflates
+        # that error near w = -1, so the coefficients are normalized first. The reference runs on the CPU, since MPS
+        # has no float64.
+        q64 = q1.data.cpu().double()
+        q64 = q64 / q64.norm(dim=-1, keepdim=True)
+        angle = 2 * q64[..., :1].arccos()
+        axis = q64[..., 1:] / (angle / 2).sin()
+        axis_angle = (axis * angle).to(device=device, dtype=dtype)
         q2 = Quaternion.from_axis_angle(axis_angle)
         q2 = q2.to(device, dtype)
         self.assert_close(q1, q2)
 
     @pytest.mark.parametrize("batch_size", [None, 1, 2, 5])
     def test_to_axis_angle(self, device, dtype, batch_size):
-        # batch_s = 5
-        # random_coefs = Quaternion.random(batch_s).data
         random_coefs = torch.tensor(
             [
                 [2.5398e-04, -2.2677e-01, -8.3897e-01, 4.9467e-01],
@@ -492,6 +559,7 @@ class TestQuaternion(BaseTester):
             dtype=dtype,
         )
 
+        random_coefs = random_coefs[0] if batch_size is None else random_coefs[:batch_size]
         q = Quaternion(random_coefs)
         axis_angle_actual = q.to_axis_angle()
 
@@ -507,7 +575,14 @@ class TestQuaternion(BaseTester):
             dtype=dtype,
         )
 
-        self.assert_close(axis_angle_expected, axis_angle_actual, 1e-4, 1e-4)
+        axis_angle_expected = axis_angle_expected[0] if batch_size is None else axis_angle_expected[:batch_size]
+        assert axis_angle_actual.shape == axis_angle_expected.shape
+
+        if dtype in (torch.float16, torch.bfloat16):
+            # the 4-decimal literals and the result each round to the dtype, half an ULP of up to 2.6: the defaults
+            self.assert_close(axis_angle_expected, axis_angle_actual)
+        else:
+            self.assert_close(axis_angle_expected, axis_angle_actual, 1e-4, 1e-4)
 
     @pytest.mark.parametrize("batch_size", [None, 1, 2, 5])
     def test_slerp(self, device, dtype, batch_size):
@@ -622,7 +697,31 @@ class TestQuaternion(BaseTester):
         euler = q.to_euler()
         euler = torch.stack(euler, -1)
 
-        self.assert_close(euler, euler_expected, 1e-4, 1e-4)
+        if dtype in (torch.float16, torch.bfloat16):
+            # Once the angles and the quaternion round to the dtype, each row is within about eps of its triple, except
+            # that roll and yaw of the third row, at cos(pitch) = 0.17, amplify the eps / 2 rounding of the quaternion
+            # about 6x. In bfloat16 that row is inside the gimbal-lock snap of euler_from_quaternion,
+            # cos(pitch) < 2 * sqrt(eps) = 0.177, which returns roll 0 and pitch -pi / 2 instead of the triple.
+            eps = torch.finfo(dtype).eps
+            near_pole = 2
+            if dtype == torch.bfloat16:
+                snapped = torch.tensor([0.0, -math.pi / 2], device=device, dtype=dtype)
+                self.assert_close(euler[near_pole, :2], snapped, rtol=0.0, atol=0.0)
+                keep = [i for i in range(euler.shape[0]) if i != near_pole]
+                euler, euler_expected = euler[keep], euler_expected[keep]
+            self.assert_close(euler, euler_expected, rtol=0.0, atol=3 * eps)
+        else:
+            self.assert_close(euler, euler_expected, 1e-4, 1e-4)
+
+    def test_deepcopy_with_autograd_history_4923(self, device, dtype):
+        # Data with a grad_fn is registered as a buffer, which torch cannot deep-copy; the copy holds it as a new
+        # leaf.
+        w = torch.tensor([[0.5, 0.5, 0.5, 0.5]], device=device, dtype=dtype, requires_grad=True)
+        q = Quaternion(w * 2)
+        copied = assert_deepcopy_copies_state_as_leaves(q)
+        self.assert_close(copied.data.detach(), q.data.detach(), rtol=0, atol=0)
+        q.data.sum().backward()
+        assert w.grad is not None
 
 
 def _to_tensor(x: Union[torch.Tensor, Quaternion]) -> torch.Tensor:
@@ -778,6 +877,34 @@ class TestQuaternionAverage(BaseTester):
         dot2 = torch.dot(q, q2.data.squeeze())
         assert dot1 > dot2  # should align closer to q1
 
+    @pytest.mark.parametrize("column_weights", [False, True])
+    def test_weighted_average_uses_linear_storage(self, device, dtype, column_weights):
+        # Repeating a pose and its negation cannot change their mean rotation. Observe tensor sizes during the
+        # public call so a quadratic weight matrix fails at a modest batch size, without an out-of-memory test.
+        members = 256
+        pose = torch.tensor([0.5, -0.5, 0.5, -0.5], device=device, dtype=dtype)
+        data = pose.expand(members, -1).clone()
+        data[1::2] = -data[1::2]
+        weights = torch.tensor([1.0, 0.0, 2.0, 0.0], device=device, dtype=dtype).repeat(members // 2)[::2]
+        if column_weights:
+            weights = weights[:, None]
+
+        class LinearStorage(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                output = func(*args, **(kwargs or {}))
+                tensors = output if isinstance(output, (tuple, list)) else (output,)
+                for tensor in tensors:
+                    if isinstance(tensor, torch.Tensor):
+                        assert tensor.numel() <= 8 * members
+                return output
+
+        with LinearStorage():
+            result = average_quaternions(Quaternion(data), weights)
+
+        self.assert_close(_align_sign(result.data[0], pose), pose)
+        assert result.data.dtype == dtype
+        assert result.data.device == device
+
     def test_single_quaternion_returns_itself(self, device, dtype):
         """Averaging a single quaternion should return it"""
         q = Quaternion.random(1, device=device, dtype=dtype).normalize()
@@ -786,7 +913,11 @@ class TestQuaternionAverage(BaseTester):
         q_t = _to_tensor(q)
 
         out_t = _align_sign(out_t, q_t)
-        self.assert_close(out_t, q_t, rtol=1e-6, atol=1e-6)
+        if dtype in (torch.float16, torch.bfloat16):
+            # the mean is normalised and rounded back to the dtype, up to an ULP of each entry: the defaults
+            self.assert_close(out_t, q_t)
+        else:
+            self.assert_close(out_t, q_t, rtol=1e-6, atol=1e-6)
 
     def test_opposite_quaternions(self, device, dtype):
         """Opposite quaternions should average to something consistent (sign ambiguity)"""
@@ -799,6 +930,15 @@ class TestQuaternionAverage(BaseTester):
 
         # Should still be a valid unit quaternion
         self.assert_close(q.norm(), torch.tensor(1.0, device=device, dtype=dtype), rtol=1e-6, atol=1e-6)
+
+    @pytest.mark.parametrize("half_dtype", [torch.float16])
+    def test_weight_sum_exceeds_half_range(self, device, half_dtype):
+        # 128 pose estimates with 600 inliers each. The counts fit in float16 but their sum does not.
+        members = torch.full((128, 4), 0.5, device=device, dtype=half_dtype)
+        weights = torch.full((128,), 600.0, device=device, dtype=half_dtype)
+        mean = average_quaternions(Quaternion(members), weights).data
+        # Identical rotations must average to themselves, up to a global sign.
+        self.assert_close(_align_sign(mean[0], members[0]), members[0])
 
     def test_invalid_weights_raise(self, device, dtype):
         """Mismatched number of weights should raise"""
@@ -998,37 +1138,33 @@ def _yaw_only_6213(device):
 class TestQuaternionAverageGradient(BaseTester):
     """``average_quaternions``' gradient is finite when the three smaller eigenvalues are not distinct (#6213)."""
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS has no float64")
     def test_identical_members_6213(self, device):
         # Two identity quaternions: sum q q^T = diag(2, 0, 0, 0), and eigh's backward divided by the zero gaps.
-        if device.type == "mps":
-            pytest.skip("MPS has no float64")
         data = torch.tensor([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], device=device, dtype=torch.float64)
         reference = average_quaternions(Quaternion(data)).data.detach()
         self.gradcheck(lambda q: _average_with_fixed_sign_6213(q, reference), (data,), fast_mode=False)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS has no float64")
     def test_rotations_about_one_axis_have_first_and_second_derivatives_6213(self, device):
         # Members about a common coordinate axis span a plane, so two of the eigenvalues are zero.
-        if device.type == "mps":
-            pytest.skip("MPS has no float64")
         data = _yaw_only_6213(device)
         reference = average_quaternions(Quaternion(data)).data.detach()
         self.gradcheck(lambda q: _average_with_fixed_sign_6213(q, reference), (data,), fast_mode=False)
         q = data.clone().requires_grad_(True)
         assert torch.autograd.gradgradcheck(lambda q: _average_with_fixed_sign_6213(q, reference), (q,))
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS has no float64")
     def test_weighted_rotations_about_one_axis_6213(self, device):
-        if device.type == "mps":
-            pytest.skip("MPS has no float64")
         data = _yaw_only_6213(device)
         weights = torch.tensor([0.5, 1.0, 2.0, 0.25], device=device, dtype=torch.float64)
         reference = average_quaternions(Quaternion(data), weights).data.detach()
         self.gradcheck(lambda q, w: _average_with_fixed_sign_6213(q, reference, w), (data, weights), fast_mode=False)
 
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="MPS has no float64")
     def test_forward_mode_under_no_grad_6213(self, device):
         # torch.func.jvp runs under no_grad too, so a call whose input carries a tangent needs the gradient path even
         # when grad mode is off; skipping it there made the tangent 0.
-        if device.type == "mps":
-            pytest.skip("MPS has no float64")
         g = torch.Generator().manual_seed(0)
         q = torch.randn(6, 4, generator=g, dtype=torch.float64).to(device)
         t = torch.randn(6, 4, generator=g, dtype=torch.float64).to(device)

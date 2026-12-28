@@ -23,6 +23,7 @@ import torch
 from torch import nn
 
 from kornia.core.check import KORNIA_CHECK, KORNIA_CHECK_IS_TENSOR, KORNIA_CHECK_TYPE
+from kornia.core.utils import is_exporting
 
 
 def _use_eager_scratch(tensor: torch.Tensor) -> bool:
@@ -41,7 +42,10 @@ def _needs_grad(tensor: torch.Tensor) -> bool:
         tensor.requires_grad
         or torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
         or torch.jit.is_tracing()
-        or torch._C._len_torch_dispatch_stack() > 0
+        # The exported graph may be differentiated even if its example input does not require gradients.
+        or is_exporting()
+        # Inspect dispatch modes only in eager execution; Dynamo cannot trace this integer query.
+        or (not torch.compiler.is_compiling() and torch._C._len_torch_dispatch_stack() > 0)
     )
 
 
@@ -51,13 +55,17 @@ def _squared_distance_transform(cost: torch.Tensor) -> torch.Tensor:
     # Eager execution reuses a single scratch buffer across tiles and axes: 2**21 elements (8 MiB in
     # float32) on CPU with 64 queries keeps inputs in L2 and candidates in L3 below glibc's mmap threshold;
     # CUDA uses 2**23 (32 MiB) and other backends/compilers use 2**24 (64 MiB) with up to 1024 queries.
+    # torch.compile on CUDA uses 2**26: Inductor fuses each tile into its reduction, so a tile allocates nothing and
+    # every extra one is another kernel to launch and compile. 2**24 was 1.4x slower on 32 x 256 x 256 masks. An
+    # exported graph allocates its tiles when run as is, so it keeps 2**24; so does torch.compile before torch 2.12,
+    # which is_exporting() also reports: torch 2.5 does not fuse them.
     # Inference uses SIMD-friendly amin without int64 index tracking; autograd detaches the tiled argmin
     # search and attaches gradients once per axis via gather (O(N) scatter_add backward instead of O(N*L)).
     use_scratch = _use_eager_scratch(cost)
     need_grad = _needs_grad(cost)
     dev_type = cost.device.type
     if torch.compiler.is_compiling():
-        budget = 2**24
+        budget = 2**26 if dev_type == "cuda" and not is_exporting() else 2**24
         max_queries = 1024
     elif dev_type == "cpu":
         budget = 2**21
@@ -143,12 +151,12 @@ def _squared_distance_transform(cost: torch.Tensor) -> torch.Tensor:
 
 
 def distance_transform(image: torch.Tensor, kernel_size: int = 3, h: float = 0.35) -> torch.Tensor:
-    r"""Compute Euclidean distances with differentiable source costs in 2D or 3D.
+    r"""Compute the distance to the nearest positive pixel per channel, weighted for values below 1, in 2D or 3D.
 
-    ``distance_transform(image)`` maps each channel of ``(B, C, H, W)`` images or
-    ``(B, C, D, H, W)`` volumes independently to distances in pixels. For binary masks,
-    this is the Euclidean distance to the nearest positive pixel, up to floating-point
-    rounding. Fractional masks use the generalized squared distance transform:
+    ``dist = distance_transform(image)`` takes a floating ``(B, C, H, W)`` image or ``(B, C, D, H, W)`` volume and
+    returns, per channel, the distance to the nearest positive pixel. For a binary mask it is the Euclidean distance
+    in pixels, exact up to floating-point rounding. A value :math:`0 < v < 1` is a soft source that adds
+    :math:`-h \log v` to the squared distance, and the result is piecewise differentiable in the image:
 
     .. math::
         D(p) = \sqrt{\min_{q: v(q)>0} \left(\|p-q\|_2^2 - h\log v(q)\right)},
@@ -177,21 +185,25 @@ def distance_transform(image: torch.Tensor, kernel_size: int = 3, h: float = 0.3
         - For dense fractional masks, a pixel with ``-h * log(v) < 1`` selects itself: every
           other pixel is at least one squared pixel away. Increase ``h`` to let stronger
           neighbours compete over longer distances.
+        - ``float16`` and ``bfloat16`` inputs are computed in ``float32`` and cast back.
 
     Args:
         image: Floating-point image or volume of shape ``(B, C, H, W)`` or ``(B, C, D, H, W)``.
         kernel_size: Odd integer of at least 3, retained for call compatibility. It does not
             change the result: the transform considers the entire spatial domain.
         h: Positive finite weight of the fractional-source cost in squared pixel units.
-            It does not affect binary distances. Half-precision inputs are computed in float32
-            and cast back.
-            ``h``, source costs and gradients must remain representable in the working dtype.
+            It does not affect binary distances. ``h``, source costs and gradients must remain
+            representable in the working dtype.
 
     Returns:
         Distances with the input's shape, dtype and device.
 
+    Raises:
+        BaseError: if ``image`` is not a floating tensor of 4 or 5 dimensions with nonempty spatial sizes,
+            ``kernel_size`` is not an odd int of at least 3, or ``h`` is not positive and finite.
+
     See Also:
-        - :class:`DistanceTransform`: Module form of this operation.
+        - :class:`DistanceTransform`: the module form.
 
     Example:
         >>> image = torch.zeros(1, 1, 5, 5)
@@ -231,18 +243,20 @@ def distance_transform(image: torch.Tensor, kernel_size: int = 3, h: float = 0.3
 
 
 class DistanceTransform(nn.Module):
-    r"""Compute Euclidean distances with differentiable source costs in 2D or 3D.
+    """Compute the distance to the nearest positive pixel per channel (module form).
 
-    ``DistanceTransform(h=0.35)(image)`` applies :func:`distance_transform` independently
-    to each channel of an image or volume, preserving its shape, dtype and device.
-    Binary masks give Euclidean distances; fractional masks use differentiable source costs.
+    ``dt = DistanceTransform(h=0.35)`` stores its arguments, and ``dist = dt(image)`` is :func:`distance_transform` on a
+    ``(B, C, H, W)`` image or ``(B, C, D, H, W)`` volume, returning distances of the same shape, dtype and device.
+
+    Convention:
+        See the Convention block on :func:`distance_transform`.
 
     Args:
         kernel_size: Odd integer of at least 3, retained for compatibility; does not affect distances.
         h: Positive finite weight of the squared-distance source cost. See :func:`distance_transform`.
 
     See Also:
-        - :func:`distance_transform`: Functional form and gradient conventions.
+        - :func:`distance_transform`: the one-call form, with the gradient conventions.
 
     """
 

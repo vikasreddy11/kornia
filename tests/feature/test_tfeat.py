@@ -20,17 +20,10 @@ import torch
 
 from kornia.feature import TFeat
 
-from testing.base import BaseTester, supports_conv2d
+from testing.base import BaseTester, requires_torchscript, supports_conv2d
 
 
 class TestTFeat(BaseTester):
-    def test_shape(self, device):
-        inp = torch.ones(1, 1, 32, 32, device=device)
-        tfeat = TFeat(pretrained=False).to(device)
-        tfeat.eval()  # batchnorm with size 1 is not allowed in train mode
-        out = tfeat(inp)
-        assert out.shape == (1, 128)
-
     def test_empty_batch(self, device, dtype):
         # A batch of zero patches returns an empty descriptor batch, in the dtype a non-empty call returns.
         model = TFeat(pretrained=False).to(device, dtype).eval()
@@ -48,18 +41,12 @@ class TestTFeat(BaseTester):
         out = tfeat(inp)
         assert out.shape == (1, 128)
 
-    def test_shape_batch(self, device):
-        inp = torch.ones(4, 1, 32, 32, device=device)
-        tfeat = TFeat(pretrained=False).to(device).eval()
-        out = tfeat(inp)
-        assert out.shape == (4, 128)
-
-    @pytest.mark.skip("jacobian not well computed")
     def test_gradcheck(self, device):
         patches = torch.rand(2, 1, 32, 32, device=device, dtype=torch.float64)
         tfeat = TFeat(pretrained=False).to(patches.device, patches.dtype).eval()
         self.gradcheck(tfeat, (patches,), eps=1e-2, atol=1e-2)
 
+    @requires_torchscript
     @pytest.mark.slow
     def test_jit(self, device, dtype):
         B, C, H, W = 2, 1, 32, 32

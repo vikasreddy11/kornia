@@ -31,6 +31,7 @@ from torch import nn
 
 from kornia.feature import (
     ALIKED,
+    CLIDD,
     DISK,
     SOLD2,
     DeDoDe,
@@ -57,7 +58,6 @@ from kornia.feature import (
     TFeat,
     XFeat,
 )
-from kornia.feature.sold2 import sold2, sold2_detector
 
 from testing.base import BaseTester
 
@@ -83,6 +83,7 @@ _RANDOM_INIT = [
     pytest.param(lambda: LoFTR(pretrained=None), id="LoFTR"),
     pytest.param(XFeat, id="XFeat"),
     pytest.param(lambda: ALIKED(model_name="aliked-n16"), id="ALIKED"),
+    pytest.param(lambda: CLIDD("A48"), id="CLIDD"),
     pytest.param(DISK, id="DISK", marks=pytest.mark.slow),
     # The B descriptor: the default G one downloads the DINOv2 backbone in its constructor.
     pytest.param(lambda: DeDoDe(descriptor_model="B"), id="DeDoDe", marks=pytest.mark.slow),
@@ -95,6 +96,7 @@ _WEIGHTED = [
     pytest.param(lambda: LoFTR("outdoor"), id="LoFTR"),
     pytest.param(XFeat.from_pretrained, id="XFeat"),
     pytest.param(lambda: ALIKED.from_pretrained("aliked-n16"), id="ALIKED"),
+    pytest.param(lambda: CLIDD.from_pretrained("A48"), id="CLIDD"),
     pytest.param(lambda: GFTTAffNetHardNet(num_features=8), id="GFTTAffNetHardNet"),
     pytest.param(lambda: HesAffNetHardNet(num_features=8), id="HesAffNetHardNet"),
     pytest.param(lambda: DoGHardNet(num_features=8), id="DoGHardNet"),
@@ -130,6 +132,12 @@ class TestPretrainedMode(BaseTester):
         for key, value in expected.items():
             assert torch.equal(actual[key], value), key
 
+    @pytest.mark.parametrize("cls", [OriNet, LAFAffNetShapeEstimator])
+    def test_incomplete_flat_weights_cannot_leave_the_model_random(self, cls, monkeypatch):
+        monkeypatch.setattr(inspect.getmodule(cls), "load_state_dict_from_url", lambda *args, **kwargs: {})
+        with pytest.raises(RuntimeError, match="Missing key"):
+            cls(pretrained=True)
+
     @pytest.mark.parametrize("factory", _RANDOM_INIT)
     def test_random_init_is_training_mode(self, factory):
         model = _network(factory())
@@ -137,10 +145,7 @@ class TestPretrainedMode(BaseTester):
         assert all(m.training for m in model.modules())
 
     @pytest.mark.parametrize("factory", _WEIGHTED)
-    def test_weighted_factories_are_eval(self, factory, monkeypatch):
-        # SOLD2_detector fetches the wireframe checkpoint from a URL whose file CI does not prefetch; SOLD2's mirror
-        # serves the same bytes and is prefetched.
-        monkeypatch.setitem(sold2_detector.urls, "wireframe", sold2.urls["wireframe"])
+    def test_weighted_factories_are_eval(self, factory):
         model = factory()
         assert not model.training
         assert not any(m.training for m in model.modules())

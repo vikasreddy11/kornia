@@ -23,7 +23,13 @@ from typing import Iterable, List, Union
 import torch
 
 from kornia.core.check import KORNIA_CHECK_SAME_DEVICE
-from kornia.core.utils import _autocast_disabled, _reconcile_under_autocast, _torch_inverse_cast, is_compiling
+from kornia.core.utils import (
+    _at_least_float32,
+    _autocast_disabled,
+    _reconcile_under_autocast,
+    _torch_inverse_cast,
+    is_compiling,
+)
 from kornia.geometry.conversions import convert_points_from_homogeneous, convert_points_to_homogeneous
 from kornia.geometry.linalg import transform_points
 
@@ -56,6 +62,8 @@ class PinholeCamera:
         - a caller's autocast region does not change :meth:`project` and :meth:`unproject`; in it, intrinsics and
           extrinsics that mix float32 and half dtypes run in float32. Under ``torch.compile`` on MPS it still does
           (torch ignores the nested guard there).
+        - ``float16`` and ``bfloat16`` points, pixels and cameras are computed in ``float32`` and the result rounded
+          once, so the products ``fx * x + cx * z`` and ``u * depth`` may exceed the ``float16`` range.
         - with ``B > 1`` cameras the points of :meth:`project`, ``(B, N, 3)`` or ``(B, H, W, 3)``, and the pixels
           of :meth:`unproject`, ``(B, N, 2)`` or ``(B, H, W, 2)``, need a leading axis of size ``B`` and at least
           three dimensions: ``(N, 3)`` and ``(1, N, 3)`` points, or ``(N, 2)`` and ``(1, N, 2)`` pixels, raise
@@ -451,7 +459,8 @@ class PinholeCamera:
         if len(point_3d.shape) < 2:
             raise ValueError(f"Input must be at least a 2D tensor. Got {point_3d.shape}")
         P = self._projection_matrix()
-        return convert_points_from_homogeneous(transform_points(P, point_3d))
+        uv = convert_points_from_homogeneous(transform_points(P, _at_least_float32(point_3d)))
+        return self._restore_dtype(uv, point_3d.dtype)
 
     def unproject(self, point_2d: torch.Tensor, depth: torch.Tensor) -> torch.Tensor:
         r"""Unproject a 2d point in 3d.
@@ -484,7 +493,18 @@ class PinholeCamera:
 
         """
         P_inv = _torch_inverse_cast(self._projection_matrix())
-        return transform_points(P_inv, convert_points_to_homogeneous(point_2d) * depth)
+        scaled = convert_points_to_homogeneous(_at_least_float32(point_2d)) * _at_least_float32(depth)
+        # A 0-dim depth does not widen the dtype of floating pixels. torch.result_type says so too, but breaks compile.
+        keeps = depth.ndim == 0 and point_2d.is_floating_point()
+        dtype = point_2d.dtype if keeps else torch.promote_types(point_2d.dtype, depth.dtype)
+        return self._restore_dtype(transform_points(P_inv, scaled), dtype)
+
+    def _restore_dtype(self, result: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """Cast to the points' ``dtype``, or to the camera's for integer points. Neither is an integer result."""
+        if not dtype.is_floating_point:
+            # Under autocast a half matrix and a float32 one make a float32 camera.
+            dtype = _reconcile_under_autocast(self._intrinsics, self._extrinsics)[0].dtype
+        return result.to(dtype) if dtype.is_floating_point else result
 
     def _projection_matrix(self) -> torch.Tensor:
         r"""Return the 4x4 projection built from the intrinsics' top-left 3x3 block.
@@ -496,6 +516,11 @@ class PinholeCamera:
         bit for bit on CPU, and to the dtype's rounding on MPS.
         """
         K, E = _reconcile_under_autocast(self._intrinsics[..., :3, :3], self._extrinsics)
+        # The homogeneous numerators ``fx * x + cx * z`` overflow float16 long before the pixels do, as in
+        # :func:`cam2pixel`, and ``cx * tz`` does the same here, so a half-precision camera is composed in float32.
+        # Intrinsics and extrinsics of different dtypes still raise.
+        if K.dtype == E.dtype:
+            K, E = _at_least_float32(K), _at_least_float32(E)
         P = torch.zeros(*K.shape[:-2], 4, 4, device=K.device, dtype=K.dtype)
         # Outside a caller's autocast region, which would round these products to half precision and the pixels with
         # them, 0.02 px in bfloat16 at 256 px on top of the product of transform_points (#6601).
@@ -729,6 +754,9 @@ def cam2pixel(cam_coords_src: torch.Tensor, dst_proj_src: torch.Tensor, eps: flo
           block on :class:`~kornia.geometry.camera.pinhole.PinholeCamera`.
         - the batch of ``dst_proj_src`` is that of ``cam_coords_src`` or 1. A point behind the camera is divided
           like any other and is not flagged.
+        - ``float16`` and ``bfloat16`` points return their dtype. Half-precision points and matrices are
+          projected and divided in ``float32`` and the pixels rounded once, so a numerator ``fx * x + cx * z``
+          beyond the ``float16`` range does not overflow.
 
     .. warning::
         The perspective division is ``x / (z + eps)`` rather than a guarded divide, so ``z = 0`` gives
@@ -757,6 +785,14 @@ def cam2pixel(cam_coords_src: torch.Tensor, dst_proj_src: torch.Tensor, eps: flo
         raise ValueError(f"Input cam_coords_src has to be in the shape of BxHxWx3. Got {cam_coords_src.shape}")
     if not (len(dst_proj_src.shape) == 3 and dst_proj_src.shape[-2:] == (4, 4)):
         raise ValueError(f"Input dst_proj_src has to be in the shape of Bx4x4. Got {dst_proj_src.shape}")
+    # The homogeneous numerators ``fx * x + cx * z`` overflow float16 long before the pixels do (a 500 px focal
+    # length at a depth of 132 reaches 65504), and ``eps`` underflows to 0 there. Half-precision points and matrices
+    # are therefore projected and divided in float32, and the pixels rounded once to the points' dtype.
+    out_dtype = cam_coords_src.dtype
+    if out_dtype in (torch.float16, torch.bfloat16):
+        cam_coords_src = cam_coords_src.float()
+    if dst_proj_src.dtype in (torch.float16, torch.bfloat16):
+        dst_proj_src = dst_proj_src.float()
     # apply projection matrix to points
     point_coords: torch.Tensor = transform_points(dst_proj_src[:, None], cam_coords_src)
     x_coord: torch.Tensor = point_coords[..., 0]
@@ -769,4 +805,7 @@ def cam2pixel(cam_coords_src: torch.Tensor, dst_proj_src: torch.Tensor, eps: flo
 
     # torch.stack and return the coordinates, that's the actual flow
     pixel_coords_dst: torch.Tensor = torch.stack([u_coord, v_coord], dim=-1)
+    # only half-precision points are rounded back; integer points keep the floating result
+    if out_dtype in (torch.float16, torch.bfloat16):
+        pixel_coords_dst = pixel_coords_dst.to(out_dtype)
     return pixel_coords_dst  # BxHxWx2

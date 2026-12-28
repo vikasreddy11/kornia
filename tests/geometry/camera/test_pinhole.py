@@ -30,7 +30,7 @@ from kornia.geometry.camera.utils import (
     create_pinhole_camera,
 )
 
-from testing.base import BaseTester, skip_unsupported_autocast
+from testing.base import BaseTester, requires_torchscript, skip_unsupported_autocast
 
 
 class TestCameraFactories(BaseTester):
@@ -202,7 +202,15 @@ class TestCam2Pixel(BaseTester):
             depth=depth, intrinsics_inv=intrinsics_inv, pixel_coords=pixel_coords_concat
         )
 
-        self.assert_close(cam_coords_output, cam_coords_input, atol=1e-4, rtol=1e-4)
+        if dtype in (torch.float16, torch.bfloat16):
+            # Rounding a pixel (|u| < W = fx) to half precision moves its unprojection by up to eps / 2 * z, and the
+            # unprojection rounds once more; the error therefore scales with each point's depth (up to 500).
+            relative_error = (cam_coords_output - cam_coords_input) / cam_coords_input[..., 2:]
+            self.assert_close(
+                relative_error, torch.zeros_like(relative_error), rtol=0.0, atol=2 * torch.finfo(dtype).eps
+            )
+        else:
+            self.assert_close(cam_coords_output, cam_coords_input, atol=1e-4, rtol=1e-4)
 
     @pytest.mark.parametrize("batch_size", [1])
     def test_gradcheck(self, batch_size, device):
@@ -243,6 +251,14 @@ class TestCam2Pixel(BaseTester):
             # At z = eps the additive denominator halves the result; a guarded divide would not.
             expected = torch.tensor([[[[1.0e14, 2.0e14], [5.0e13, 1.0e14]]]], device=device, dtype=dtype)
             self.assert_close(uv, expected)
+
+    def test_integer_points_return_a_floating_result(self, device):
+        # Only float16 and bfloat16 points are rounded back to their dtype; integer points keep the floating
+        # result of the projection rather than being truncated to [0, 0].
+        cam_coords = torch.tensor([[[[1, 2, 4]]]], device=device)
+        uv = kornia.geometry.camera.cam2pixel(cam_coords, torch.eye(4, device=device)[None])
+        assert uv.dtype == torch.float32
+        self.assert_close(uv, torch.tensor([[[[0.25, 0.5]]]], device=device))
 
     @pytest.mark.parametrize("shape", [(), (4, 4), (3, 3), (1, 3, 3), (1, 3, 4), (1, 5, 4), (1, 1, 4, 4)])
     def test_invalid_projection_shape_4266(self, shape, device, dtype):
@@ -354,7 +370,12 @@ class TestPixel2Cam(BaseTester):
         )
         pixel_coords_concat = torch.cat([pixel_coords_output, last_ch], axis=-1)
 
-        self.assert_close(pixel_coords_concat, pixel_coords_input, atol=1e-4, rtol=1e-4)
+        if dtype in (torch.float16, torch.bfloat16):
+            # The camera point rounds by eps / 2 relative, which moves the pixel by up to eps / 2 * |u - cx|
+            # <= eps / 2 * W / 2, and the pixel itself rounds by up to eps / 2 * W.
+            self.assert_close(pixel_coords_concat, pixel_coords_input, atol=torch.finfo(dtype).eps * W, rtol=0.0)
+        else:
+            self.assert_close(pixel_coords_concat, pixel_coords_input, atol=1e-4, rtol=1e-4)
 
     @pytest.mark.parametrize("batch_size", [1])
     @pytest.mark.slow
@@ -728,7 +749,12 @@ class TestPinholeCamera(BaseTester):
 
         point_2d = pinhole.project(point_3d)
         point_3d_hat = pinhole.unproject(point_2d, depth)
-        self.assert_close(point_3d, point_3d_hat, atol=1e-4, rtol=1e-4)
+        if dtype in (torch.float16, torch.bfloat16):
+            # The pixels (|u| <= 4) round by up to eps / 2 * 4, and unprojecting scales that by depth / fx <= 4 / 1:
+            # 8 eps, plus the roundings of the camera matrices and the depth.
+            self.assert_close(point_3d, point_3d_hat, atol=16 * torch.finfo(dtype).eps, rtol=0.0)
+        else:
+            self.assert_close(point_3d, point_3d_hat, atol=1e-4, rtol=1e-4)
 
     def test_pinhole_camera_device(self, device, dtype):
         batch_size = 5
@@ -1121,6 +1147,7 @@ class TestPinholeCamera(BaseTester):
         with pytest.raises(ValueError, match="leading batch axes of the points"):
             cam.project(torch.ones(1, 5, 3, device=device, dtype=dtype))
 
+    @requires_torchscript
     def test_rank4_construction_does_not_warn_under_trace_4266(self, device, dtype):
         k, e, h, w = self._rank4_cameras(device, dtype)
 
@@ -1371,6 +1398,77 @@ class TestPinholeCameraAutocast(BaseTester):
         with torch.autocast(device.type, dtype=half):
             actual = camera.project(points)
         self.assert_close(actual, reference.project(points), rtol=0, atol=0)
+
+
+class TestPinholeCameraHalfPrecision(BaseTester):
+    """Points and cameras in half precision are computed in float32 and rounded once."""
+
+    # A 1600 x 900 camera at t = (0, 0, 40), so cx * tz = 32000. The point (24, -9, 20) is at depth 60 and projects
+    # to (1000 * 24 / 60 + 800, 1000 * -9 / 60 + 450) = (1200, 300). The numerator 1000 * 24 + 800 * 60 = 72000 and
+    # the product u * depth = 72000 are past the float16 range, while every input and every result is inside it.
+
+    @staticmethod
+    def _camera(device, dtype):
+        intrinsics = torch.eye(4, device=device, dtype=dtype)[None]
+        intrinsics[0, 0, 0] = intrinsics[0, 1, 1] = 1000.0
+        intrinsics[0, 0, 2], intrinsics[0, 1, 2] = 800.0, 450.0
+        extrinsics = torch.eye(4, device=device, dtype=dtype)[None]
+        extrinsics[0, 2, 3] = 40.0
+        size = torch.ones(1, device=device)
+        return kornia.geometry.camera.PinholeCamera(intrinsics, extrinsics, 900 * size, 1600 * size)
+
+    @pytest.mark.parametrize("camera_dtype", [torch.float32, None], ids=["float32-camera", "same-dtype-camera"])
+    def test_project_numerator_beyond_float16(self, camera_dtype, device, dtype):
+        camera = self._camera(device, camera_dtype or dtype)
+        uv = camera.project(torch.tensor([[[24.0, -9.0, 20.0]]], device=device, dtype=dtype))
+        assert uv.dtype == dtype
+        self.assert_close(uv, torch.tensor([[[1200.0, 300.0]]], device=device, dtype=dtype))
+
+    @pytest.mark.parametrize("camera_dtype", [torch.float32, None], ids=["float32-camera", "same-dtype-camera"])
+    def test_unproject_product_beyond_float16(self, camera_dtype, device, dtype):
+        camera = self._camera(device, camera_dtype or dtype)
+        pixels = torch.tensor([[[1200.0, 300.0]]], device=device, dtype=dtype)
+        points = camera.unproject(pixels, torch.tensor([[[60.0]]], device=device, dtype=dtype))
+        assert points.dtype == dtype
+        expected = torch.tensor([[[24.0, -9.0, 20.0]]], device=device, dtype=dtype)
+        self.assert_close(points, expected, rtol=0.0, atol=max(60 * torch.finfo(dtype).eps, 1e-4))
+
+    def test_half_camera_with_float32_points(self, device, dtype):
+        uv = self._camera(device, dtype).project(torch.tensor([[[24.0, -9.0, 20.0]]], device=device))
+        assert uv.dtype == torch.float32
+        self.assert_close(uv, torch.tensor([[[1200.0, 300.0]]], device=device))
+
+    def test_integer_points_take_the_camera_dtype(self, device, dtype):
+        camera = self._camera(device, dtype)
+        uv = camera.project(torch.tensor([[[24, -9, 20]]], device=device))
+        points = camera.unproject(torch.tensor([[[1200, 300]]], device=device), torch.tensor([[[60]]], device=device))
+        assert uv.dtype == points.dtype == dtype
+
+    def test_scalar_depth_keeps_the_pixel_dtype(self, device, dtype):
+        camera = self._camera(device, torch.float32)
+        pixels = torch.tensor([[[1200.0, 300.0]]], device=device, dtype=dtype)
+        points = camera.unproject(pixels, torch.tensor(60.0, device=device))
+        assert points.dtype == dtype
+        expected = torch.tensor([[[24.0, -9.0, 20.0]]], device=device, dtype=dtype)
+        self.assert_close(points, expected, rtol=0.0, atol=max(60 * torch.finfo(dtype).eps, 1e-4))
+
+    def test_integer_points_take_the_reconciled_camera_dtype_under_autocast(self, device):
+        half = self._camera(device, torch.float16)
+        camera = kornia.geometry.camera.PinholeCamera(half.intrinsics, half.extrinsics.float(), half.height, half.width)
+        pixels, depth = torch.tensor([[[1200, 300]]], device=device), torch.tensor([[[60]]], device=device)
+        with torch.autocast(device.type, dtype=torch.bfloat16 if device.type == "cpu" else torch.float16):
+            uv = camera.project(torch.tensor([[[24, -9, 20]]], device=device))
+            points = camera.unproject(pixels, depth)
+        self.assert_close(uv, torch.tensor([[[1200.0, 300.0]]], device=device))
+        self.assert_close(points, torch.tensor([[[24.0, -9.0, 20.0]]], device=device), rtol=0.0, atol=1e-4)
+
+    @pytest.mark.applies_to(devices=("cpu",), reason="torch has no integer matrix product on every accelerator")
+    def test_integer_camera_returns_fractional_pixels(self, device):
+        eye = torch.eye(4, device=device, dtype=torch.int64)[None]
+        size = torch.ones(1, device=device)
+        camera = kornia.geometry.camera.PinholeCamera(eye, eye, 4 * size, 4 * size)
+        uv = camera.project(torch.tensor([[[1, 2, 4]]], device=device))
+        self.assert_close(uv, torch.tensor([[[0.25, 0.5]]], device=device))
 
 
 class TestLegacyPinholeVectorApiRemoved:

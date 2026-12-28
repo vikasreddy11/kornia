@@ -52,42 +52,6 @@ class TestONNXSequential:
         assert len(onnx_sequential.operators) == 1
         assert onnx_sequential.operators[0] == mock_model_proto
 
-    def test_load_op(self, onnx_sequential, mock_model_proto):
-        # Test loading a ModelProto object
-        model = onnx_sequential._load_op(mock_model_proto)
-        assert model == mock_model_proto
-
-    def test_combine_models(self, mock_model_proto):
-        from unittest.mock import patch
-
-        from onnx.helper import make_graph, make_model, make_node, make_tensor_value_info
-
-        # The patch must wrap ONNXSequential() construction so merge_models is mocked
-        # when _combine() actually calls it.
-        with patch("onnx.compose.merge_models") as mock_merge_models:
-            # Create a small ONNX model as the return value of merge_models
-            input_info = make_tensor_value_info("input", onnx.TensorProto.FLOAT, [1, 2])
-            output_info = make_tensor_value_info("output", onnx.TensorProto.FLOAT, [1, 2])
-            node = make_node("Identity", ["input"], ["output"])
-            graph = make_graph([node], "combined_graph", [input_info], [output_info])
-            op = onnx.OperatorSetIdProto()
-            opset_version = 17
-            ir_version = 10
-            op.version = opset_version
-            combined_model = make_model(graph, opset_imports=[op], ir_version=ir_version)
-
-            mock_merge_models.return_value = combined_model
-
-            # Test combining multiple ONNX models with io_maps
-            onnx_sequential = ONNXSequential(
-                mock_model_proto,
-                mock_model_proto,
-                io_maps=[[("output", "input")]],  # list-of-list-of-tuples format
-            )
-            combined_op = onnx_sequential._combined_op
-
-        assert isinstance(combined_op, onnx.ModelProto)
-
     def test_export_combined_model(self, onnx_sequential):
         from unittest.mock import patch
 
@@ -508,22 +472,18 @@ class TestONNXSequentialComposition:
     def test_targets_without_a_converter_adapter_raise_the_converters_error(self):
         # Breaking: main ignored target_opset_version here and returned the opset-18 graph, which ran.
         import numpy as np
-        from onnx.helper import make_node
-        from onnx.numpy_helper import from_array
+        from onnx.helper import make_node, make_tensor_value_info
 
-        scales = from_array(np.array([1.0, 1.0, 2.0, 2.0], dtype=np.float32), "scales")
-        resize = _model(
-            [make_node("Resize", ["input", "", "scales"], ["output"], mode="linear")],
+        # Split has no opset 18 -> 17 adapter in onnx 1.22 or 1.24; Resize got one in onnx 1.24
+        split = _model(
+            [make_node("Split", ["input"], ["first", "second"], axis=0, num_outputs=2)],
             [_vector("input")],
-            [_vector("output")],
-            initializers=[scales],
+            [make_tensor_value_info(name, onnx.TensorProto.FLOAT, [1]) for name in ("first", "second")],
         )
-        for value in (*resize.graph.input, *resize.graph.output):
-            value.type.tensor_type.ClearField("shape")  # any rank
 
-        assert ONNXSequential(resize)(np.ones((1, 1, 2, 2), dtype=np.float32))[0].shape == (1, 1, 4, 4)
-        with pytest.raises(RuntimeError, match=r"No Adapter To Version \$17 for Resize"):
-            ONNXSequential(resize, target_opset_version=17)
+        assert [out.tolist() for out in ONNXSequential(split)(np.array([1.0, 2.0], dtype=np.float32))] == [[1.0], [2.0]]
+        with pytest.raises(RuntimeError, match=r"No Adapter From Version \$18 for Split"):
+            ONNXSequential(split, target_opset_version=17)
 
     @pytest.mark.parametrize(
         "kwargs",

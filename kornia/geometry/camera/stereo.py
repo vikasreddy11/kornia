@@ -126,7 +126,8 @@ class StereoCamera:
           ``cy`` or a zero or reversed baseline. Left and right matrices with different batch sizes raise a plain
           :class:`RuntimeError` instead, except a right batch of 1, which is paired with every left matrix. The
           method raises :class:`StereoException` for a disparity map that is not a floating ``(B, H, W, 1)``
-          tensor. An integer rig is accepted; its ``Q`` is in the default floating dtype.
+          tensor. An integer rig is accepted; its ``Q`` is in the default floating dtype, and a ``float16`` or
+          ``bfloat16`` rig's ``Q`` is ``float32``.
 
     .. warning::
         ``W = Q[3, 3] - fy * d`` with ``Q[3, 3] = fy * (cx_left - cx_right)``, so ``W = 0`` where the disparity
@@ -346,8 +347,11 @@ class StereoCamera:
         the corresponding point cloud. Note that this is in a general form that allows different focal
         lengths in the x and y direction.
 
-        Integer camera matrices use the default floating-point dtype for Q; floating-point cameras
-        retain their dtype. The stored camera matrices and intrinsic parameter properties are unchanged.
+        Integer camera matrices use the default floating-point dtype for Q; ``float32`` and ``float64`` cameras
+        retain their dtype. ``float16`` and ``bfloat16`` rigs get a ``float32`` Q: a real rig's
+        ``Q[2, 3] = fx * fy * baseline`` exceeds the ``float16`` range (``-2.8e5`` for a 721 px focal length and a
+        0.54 m baseline), and reprojection then runs in ``float32`` and returns the disparity dtype. The stored
+        camera matrices and intrinsic parameter properties keep the rig's dtype.
 
         Return:
             The Q matrix of shape ``(B, 4, 4)``.
@@ -364,11 +368,17 @@ class StereoCamera:
         """
         floating_camera = self.rectified_left_camera.is_floating_point()
         dtype = self.dtype if floating_camera else torch.get_default_dtype()
-        # Promote before products and negation, which can overflow for narrow integer cameras.
-        fx, fy = self.fx.to(dtype), self.fy.to(dtype)
-        cx_left, cx_right, cy = self.cx_left.to(dtype), self.cx_right.to(dtype), self.cy.to(dtype)
-        baseline: torch.Tensor = -self.tx
-        Q = torch.zeros((self.batch_size, 4, 4), device=self.device, dtype=dtype)
+        # Promote before products and negation, which can overflow for narrow integer cameras. Half-precision rigs
+        # keep Q in float32: Q[2, 3] = fx * fy * baseline of a real rig is past the float16 range, the partial
+        # product fx * fy overflows float16 from fx = fy = 256, and each product would round in the half dtype.
+        work = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+        fx, fy = self.fx.to(work), self.fy.to(work)
+        cx_left, cx_right, cy = self.cx_left.to(work), self.cx_right.to(work), self.cy.to(work)
+        if work == dtype:
+            baseline: torch.Tensor = -self.tx
+        else:
+            baseline = self.rectified_right_camera[..., 0, 3].to(work) / fx
+        Q = torch.zeros((self.batch_size, 4, 4), device=self.device, dtype=work)
         Q[:, 0, 0] = fy * baseline
         Q[:, 0, 3] = -fy * cx_left * baseline
         Q[:, 1, 1] = fx * baseline
@@ -527,6 +537,8 @@ def reproject_disparity_to_3D(
         conversion to the returned disparity dtype. The matrix multiplication and
         homogeneous conversion use Q's dtype, which a caller's autocast region does not
         change, outside TorchScript, where a scripted call keeps the caller's precision.
+        With float32 or float64 Q, half-precision disparity uses Q's dtype for the pixel
+        grid, so rounding the disparity values does not also round the pixel indices.
         The absolute W cutoff is the existing coordinate policy: scaling Q can change
         validity near the cutoff, while Q and -Q have the same mask.
 
@@ -552,7 +564,12 @@ def reproject_disparity_to_3D(
     if Q_matrix.shape[0] != batch_size and Q_matrix.shape[0] != 1:
         raise ValueError("Q_matrix batch size must match disparity_tensor or be 1.")
 
-    uv = create_meshgrid(rows, cols, normalized_coordinates=False, device=device, dtype=dtype)
+    # Match the precision of wide Q before forming the grid. Casting rounded half-precision
+    # coordinates to Q's dtype after stacking cannot distinguish adjacent pixels again.
+    grid_dtype = dtype
+    if dtype in (torch.float16, torch.bfloat16) and Q_matrix.dtype in (torch.float32, torch.float64):
+        grid_dtype = Q_matrix.dtype
+    uv = create_meshgrid(rows, cols, normalized_coordinates=False, device=device, dtype=grid_dtype)
     uv = uv.expand(batch_size, -1, -1, -1)
     # create_meshgrid(normalized_coordinates=False) returns (x, y), so uv[..., 0] is the
     # column and uv[..., 1] is the row. u is the column and v the row, as in
@@ -562,18 +579,20 @@ def reproject_disparity_to_3D(
     u, v = torch.unbind(uv, dim=-1)
     u, v = torch.unsqueeze(u, -1), torch.unsqueeze(v, -1)
     # The pixel count is spelled out: a ``-1`` cannot be inferred for an empty batch.
-    uvd = torch.stack((u, v, disparity_tensor), 1).reshape(batch_size, 3, rows * cols).permute(0, 2, 1)
+    # Make the cast explicit because ONNX Concat requires inputs of one dtype.
+    disparity = disparity_tensor.to(grid_dtype)
+    uvd = torch.stack((u, v, disparity), 1).reshape(batch_size, 3, rows * cols).permute(0, 2, 1)
     # Preserve transform_points' empty point-set path, including its lack of a Q
     # gradient connection. There are no entries to diagnose in the empty mask.
     if rows * cols == 0:
-        points = uvd.reshape(batch_size, rows, cols, 3)
+        points = uvd.to(dtype).reshape(batch_size, rows, cols, 3)
         if return_mask:
             return points, torch.empty_like(disparity_tensor, dtype=torch.bool)
         return points
     # Keep the actual homogeneous components for diagnostics: finite output alone
     # cannot distinguish a placeholder, or finite XYZ produced by infinite W.
-    # This is transform_points' existing bmm/conversion/cast path, shared by both
-    # return modes so requesting diagnostics cannot select different arithmetic.
+    # This is stereo's established bmm/conversion/cast path, shared by both return modes so requesting diagnostics
+    # cannot select different arithmetic. Its absolute W cutoff is intentionally distinct from transform_points.
     uvd_h = convert_points_to_homogeneous(uvd).to(Q_matrix.dtype)
     Q_t = Q_matrix.expand(batch_size, -1, -1).transpose(-1, -2)
     if torch.jit.is_scripting():

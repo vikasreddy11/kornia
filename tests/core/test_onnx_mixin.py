@@ -32,7 +32,7 @@ from kornia.core._compat import torch_version_ge
 from kornia.core.mixin.onnx import ONNXMixin, ONNXRuntimeMixin
 from kornia.filters import GaussianBlur2d
 
-from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available
+from testing.base import DYNAMO_UNAVAILABLE_REASON, BaseTester, dynamo_is_available, onnx_exporter_params
 
 onnx = pytest.importorskip("onnx")
 ort = pytest.importorskip("onnxruntime")
@@ -44,6 +44,9 @@ if torch_version_ge(2, 9, 0):
 DOCUMENTED_OPSET = 18
 
 _RGB = {"input_shape": [-1, 3, -1, -1], "output_shape": [-1, 3, -1, -1]}
+
+
+_EXPORTERS = onnx_exporter_params("default-exporter", "legacy-exporter")
 
 
 def _default_domain_opset(op):
@@ -64,8 +67,8 @@ def _cache_of(module):
 
 # What a module keeps from its last call and reads back afterwards (#6140): the output cache of ``show()`` / ``save()``;
 # the parameters ``inverse()`` replays; the transformation matrix, built or lazy, and the params dict and values it was
-# computed from, which the containers' annotation handlers match against; a container's per-child matrices; and
-# ``AugmentationSequential``'s input and mask dtypes.
+# computed from, which the containers' annotation handlers match against; a container's per-child matrices, and what a
+# replay with no image reads in place of some of them; and ``AugmentationSequential``'s input and mask dtypes.
 _CALL_STATE = (
     "_output_image",
     "_params",
@@ -74,6 +77,7 @@ _CALL_STATE = (
     "_transform_matrix_params",
     "_transform_matrix_params_snapshot",
     "_transform_matrices",
+    "_replay_matrices",
     "input_dtype",
     "mask_dtype",
 )
@@ -130,6 +134,11 @@ _NOT_CALL_STATE = {
         ("_sequence_matrices",),
         "the enclosing AugmentationSequential reads it right after this image call, in the same call",
     ),
+    "_MaskList.add": (
+        ("first",),
+        "the first sample's working copy; a _MaskList lives for one call and is not stored on the module",
+    ),
+    "_MaskList.finish": (("first",), "clears that working copy at the end of the same call"),
     "_BasicAugmentationBase.set_rng_device_and_dtype": (("device", "dtype"), "called by .to(), not by a call"),
     "RandomGeneratorBase.set_rng_device_and_dtype": (
         ("device", "dtype", "_sampler_attrs"),
@@ -313,7 +322,7 @@ class TestONNXExportMixin(BaseTester):
     # Not "dynamo" in the ids: conftest deselects every test whose name contains it unless an optimizer is set. The
     # default exporter is torch.export-based from torch 2.9 and the legacy one before.
     @pytest.mark.parametrize("case", ["container", "module"], ids=["nested-container", "bare-module"])
-    @pytest.mark.parametrize("exporter", [{}, {"dynamo": False}], ids=["default-exporter", "legacy-exporter"])
+    @pytest.mark.parametrize("exporter", _EXPORTERS)
     def test_export_keeps_the_state_inverse_reads_6140(self, exporter, case):
         exported, aug, y, expected = self._augmented(case)
         modules = list(exported.modules())
@@ -326,7 +335,7 @@ class TestONNXExportMixin(BaseTester):
         assert all(_same_objects(_call_state_of(m), state) for m, state in zip(modules, before))
         self.assert_close(aug.inverse(y), expected)
 
-    @pytest.mark.parametrize("exporter", [{}, {"dynamo": False}], ids=["default-exporter", "legacy-exporter"])
+    @pytest.mark.parametrize("exporter", _EXPORTERS)
     def test_export_leaves_no_state_on_a_module_never_called_6140(self, exporter):
         # Several of the attributes are class-level defaults until a call stores them on the instance.
         import kornia.augmentation as K
@@ -361,7 +370,7 @@ class TestONNXExportMixin(BaseTester):
     # A static shape: with a dynamic batch, the dynamo exporter stops in the generators before the modules below run.
     _STATIC = {"input_shape": [2, 3, 4, 4], "pseudo_shape": [2, 3, 4, 4]}
 
-    @pytest.mark.parametrize("exporter", [{}, {"dynamo": False}], ids=["default-exporter", "legacy-exporter"])
+    @pytest.mark.parametrize("exporter", _EXPORTERS)
     def test_export_keeps_the_matrix_of_a_policy_6140(self, exporter):
         # Under a capture, where ``is_exporting()`` skips the reset, a policy appends the dummy's matrices in place to
         # the list its ``transform_matrix`` composes, so putting the same list back is not enough.
@@ -443,7 +452,7 @@ class TestONNXExportMixin(BaseTester):
         assert all(params[key] is items[key] for key in items)
         self.assert_close(aug.inverse(y), expected)
 
-    @pytest.mark.parametrize("exporter", [{}, {"dynamo": False}], ids=["default-exporter", "legacy-exporter"])
+    @pytest.mark.parametrize("exporter", _EXPORTERS)
     def test_export_leaves_a_resized_crop_copyable_6140(self, exporter):
         # ``ResizedCropGenerator`` stored each call's crop sizes on itself. A dynamo export on torch 2.9 left its fake
         # tensor there, and ``deepcopy`` and ``pickle`` raised afterwards. The sizes are now passed on, not stored.
@@ -663,7 +672,7 @@ class TestONNXExportMixinDtypeDevice(BaseTester):
 
 
 class TestONNXExportMixinRandomState(BaseTester):
-    @pytest.mark.parametrize("exporter", [{}, {"dynamo": False}], ids=["default-exporter", "legacy-exporter"])
+    @pytest.mark.parametrize("exporter", _EXPORTERS)
     def test_export_gives_back_the_random_state_6140(self, device, exporter):
         # The dummy and the export's run on it draw from the global generators, an augmentation moved to a device on
         # that device's, so the draws after an export were not the ones the same calls make without it (#6140).

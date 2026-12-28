@@ -22,6 +22,7 @@ from typing import Any, Optional
 
 import torch
 from torch import nn
+from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 
 from kornia.core.download import hf_url, load_state_dict_from_url
 
@@ -109,10 +110,10 @@ class LoFTR(nn.Module):
         - ``confidence`` is the coarse matching score of the match, a dual-softmax score with the default
           ``match_type``; only matches above ``max(thr, 0)`` are returned, with the ``thr`` of
           ``config["match_coarse"]``, 0.2 by default.
-        - Known defect: with ``mask0`` or ``mask1``, the border strip in which coarse matches are dropped
-          (``border_rm`` coarse cells, 16 pixels by default) is measured from the edges of the padded image, not of
-          its valid region, so matches next to the padding are kept
-          (`#5888 <https://github.com/kornia/kornia/issues/5888>`_).
+        - Coarse matches within ``border_rm`` cells of an edge are dropped (2 cells, 16 pixels by default).
+          With ``mask0`` or ``mask1``, each sample's border is measured from its valid region, assumed to be a
+          top-left-aligned rectangle with padding on the right and bottom. Either mask may be supplied alone;
+          the other image is then treated as fully valid. Masks are sampled at the coarse cell centres.
 
     Args:
         pretrained: Download and set pretrained weights to the model. Options: 'outdoor', 'indoor', 'indoor_new'.
@@ -283,6 +284,18 @@ class LoFTR(nn.Module):
             mask_c0 = data["mask0"][..., ::stride_c, ::stride_c].flatten(-2)
         if "mask1" in data:
             mask_c1 = data["mask1"][..., ::stride_c, ::stride_c].flatten(-2)
+        if mask_c0 is not None or mask_c1 is not None:
+            # Border removal reads spatial masks from _data, separately from the flattened attention masks.
+            # Supply both because coarse matching also uses the pair to count valid training candidates.
+            # Boolean masks count cells exactly, regardless of mask value or floating-point reduction precision.
+            for side, mask, features in ((0, mask_c0, features0), (1, mask_c1, features1)):
+                coarse = features["coarse"]
+                shape = (coarse.size(0), coarse.size(2), coarse.size(3))
+                _data[f"mask{side}"] = (
+                    torch.ones(shape, device=coarse.device, dtype=torch.bool)
+                    if mask is None
+                    else mask.reshape(shape).bool()
+                )
         feat_c0, feat_c1 = self.loftr_coarse(feat_c0, feat_c1, mask_c0, mask_c1)
 
         # 3. match coarse-level
@@ -312,7 +325,7 @@ class LoFTR(nn.Module):
         return out
 
     def load_state_dict(self, state_dict: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
-        """Load a checkpoint state dictionary into the module.
+        """Load a checkpoint without modifying the caller's state dictionary or its metadata.
 
         Args:
             state_dict: Checkpoint state dictionary whose keys are adapted to this module layout.
@@ -322,7 +335,11 @@ class LoFTR(nn.Module):
         Returns:
             Result returned by the parent `load_state_dict` implementation.
         """
-        for k in list(state_dict.keys()):
-            if k.startswith("matcher."):
-                state_dict[k.replace("matcher.", "", 1)] = state_dict.pop(k)
+        # Adapt training checkpoints on shallow copies: callers can reuse the original mapping, and the weights
+        # stay shared for assign=True. Module-version metadata needs the same prefix adaptation as tensor keys;
+        # copy its entries too because PyTorch records assign=True in each module's local metadata.
+        state_dict = copy.copy(state_dict)
+        if hasattr(state_dict, "_metadata"):
+            state_dict._metadata = {key: copy.copy(value) for key, value in state_dict._metadata.items()}
+        consume_prefix_in_state_dict_if_present(state_dict, "matcher.")
         return super().load_state_dict(state_dict, *args, **kwargs)

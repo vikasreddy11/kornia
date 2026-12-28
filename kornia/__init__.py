@@ -76,6 +76,7 @@ from . import (
     models,
     morphology,
     onnx,
+    profiler,
     tracking,
 )
 
@@ -132,4 +133,4 @@ def __getattr__(name: str) -> Any:
 
 
 # Version variable
-__version__ = "0.9.1.dev"
+__version__ = "0.10.1.dev"

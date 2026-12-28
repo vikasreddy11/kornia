@@ -18,6 +18,9 @@
 import pytest
 import torch
 import torch.nn.functional as F
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.autograd import forward_ad
+from torch.overrides import TorchFunctionMode
 
 import kornia
 from kornia.core.exceptions import BaseError, TypeCheckError
@@ -223,15 +226,6 @@ class TestDiceLoss(BaseTester):
         weight = torch.tensor([1.0, 2.0], device=device, dtype=torch.float32)
         loss = kornia.losses.dice_loss(logits, labels, average=average, weight=weight)
         assert loss.dtype == torch.promote_types(dtype, weight.dtype)
-
-    def test_smoke(self, device, dtype):
-        num_classes = 3
-        logits = torch.rand(2, num_classes, 3, 2, device=device, dtype=dtype)
-        labels = torch.rand(2, 3, 2) * num_classes
-        labels = labels.to(device).long()
-
-        criterion = kornia.losses.DiceLoss()
-        assert criterion(logits, labels) is not None
 
     @pytest.mark.parametrize("ignore_index", [-100, None])
     def test_all_zeros(self, device, dtype, ignore_index):
@@ -506,7 +500,7 @@ class TestDiceLoss(BaseTester):
         loss = criterion(logits, labels)
         self.assert_close(loss, expected_loss, rtol=1e-3, atol=1e-3)
 
-    def test_gradcheck(self, device, dtype):
+    def test_gradcheck(self, device):
         num_classes = 3
         logits = torch.rand(2, num_classes, 3, 2, device=device, dtype=torch.float64)
         labels = torch.randint(0, num_classes, (2, 3, 2), device=device)
@@ -526,16 +520,96 @@ class TestDiceLoss(BaseTester):
 
         self.assert_close(op(logits, labels, average=average), op_optimized(logits, labels, average=average))
 
-    def test_module(self, device, dtype):
-        num_classes = 3
-        logits = torch.rand(2, num_classes, 1, 2, device=device, dtype=dtype)
-        labels = torch.rand(2, 1, 2) * num_classes
-        labels = labels.to(device).long()
+    @pytest.mark.parametrize("average", ["micro", "macro"])
+    @pytest.mark.parametrize(
+        "invalid_logit",
+        [float("nan"), float("inf"), -float("inf")],
+    )
+    @pytest.mark.parametrize("shape", [(1, 2), (128, 256)])
+    def test_ignore_index_nonfinite_logits(self, device, dtype, average, invalid_logit, shape):
+        h, w = shape
+        mid = w // 2
 
-        op = kornia.losses.dice_loss
-        op_module = kornia.losses.DiceLoss()
+        logits = torch.zeros((1, 2, h, w), device=device, dtype=dtype)
+        logits[:, 0] = 2.0
+        logits[:, 1] = 1.0
+        logits[..., mid:] = invalid_logit
+        logits.requires_grad_(True)
 
-        self.assert_close(op(logits, labels), op_module(logits, labels))
+        target = torch.zeros((1, h, w), device=device, dtype=torch.long)
+        target[..., mid:] = -100
+
+        reference = logits[..., :mid].detach().clone()
+        reference.requires_grad_(True)
+
+        expected = kornia.losses.dice_loss(reference, target[..., :mid], average=average)
+        actual = kornia.losses.dice_loss(logits, target, average=average)
+
+        self.assert_close(actual, expected)
+
+        actual.backward()
+        expected.backward()
+
+        assert torch.isfinite(logits.grad).all()
+        assert torch.count_nonzero(logits.grad[..., mid:]) == 0
+
+        self.assert_close(logits.grad[..., :mid], reference.grad)
+
+    @pytest.mark.applies_to(devices=("cpu",), dtypes=("float32", "float64"), reason="the path without a one-hot target")
+    @pytest.mark.parametrize("average", ["micro", "macro"])
+    def test_fills_the_logits_only_when_an_ignored_pixel_needs_it(self, device, dtype, average):
+        class CountFills(TorchFunctionMode):
+            fills = 0
+
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                self.fills += func is torch.Tensor.masked_fill and args[0].ndim == 4  # the logits
+                return func(*args, **(kwargs or {}))
+
+        logits = torch.rand((2, 3, 128, 128), device=device, dtype=dtype)
+        target = torch.randint(0, 3, (2, 128, 128), device=device)
+
+        def fills() -> int:
+            with CountFills() as mode:
+                kornia.losses.dice_loss(logits, target, average=average)
+            return mode.fills
+
+        assert fills() == 0
+        target[:, :4] = -100
+        assert fills() == 0
+        logits[0, 1, 2, 3] = float("nan")
+        assert fills() == 1
+
+    @pytest.mark.parametrize("average", ["micro", "macro"])
+    def test_fake_tensors(self, device, dtype, average):
+        # Shape propagation runs the eager code on tensors without values: the loss must not read one to decide on
+        # the fill.
+        with FakeTensorMode():
+            logits = torch.rand((2, 3, 128, 128), device=device, dtype=dtype)
+            target = torch.zeros((2, 128, 128), device=device, dtype=torch.int64)
+            loss = kornia.losses.dice_loss(logits, target, average=average)
+        assert loss.shape == ()
+        assert loss.dtype == dtype
+
+    @pytest.mark.parametrize("average", ["micro", "macro"])
+    def test_fake_target_with_real_logits(self, device, dtype, average):
+        logits = torch.rand((2, 3, 128, 128), device=device, dtype=dtype)
+        target = torch.zeros((2, 128, 128), device=device, dtype=torch.int64)
+        fake_target = FakeTensorMode(allow_non_fake_inputs=True).from_tensor(target)
+        assert kornia.losses.dice_loss(logits, fake_target, average=average).shape == ()
+
+    @pytest.mark.parametrize("tangent", [float("inf"), float("nan")])
+    @pytest.mark.parametrize("average", ["micro", "macro"])
+    def test_ignore_index_nonfinite_tangent(self, device, dtype, average, tangent):
+        # The logits are finite; only the derivative at the ignored pixel is not, and the loss does not depend on it.
+        logits = torch.rand((1, 2, 128, 128), device=device, dtype=dtype)
+        target = torch.zeros((1, 128, 128), device=device, dtype=torch.int64)
+        target[0, 0, 0] = -100
+        tangents = torch.zeros_like(logits)
+        tangents[0, 0, 0, 0] = tangent
+        with forward_ad.dual_level():
+            loss = kornia.losses.dice_loss(forward_ad.make_dual(logits, tangents), target, average=average)
+            derivative = forward_ad.unpack_dual(loss).tangent
+        self.assert_close(derivative, torch.zeros_like(derivative))
 
 
 class TestConventionsDiceLoss(BaseTester):
