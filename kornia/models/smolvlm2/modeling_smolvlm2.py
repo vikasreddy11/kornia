@@ -40,7 +40,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from kornia.core.utils import is_compiling
+from kornia.core._compat import torch_version_ge
+from kornia.core.utils import is_compiling, is_exporting
 from kornia.models.siglip2.vision_encoder import SigLip2VisionModel
 
 from .configuration_smolvlm2 import SmolVLM2Config, SmolVLM2TextConfig
@@ -428,23 +429,31 @@ class SmolVLM2Model(nn.Module):
         """
         image_mask = input_ids == self.image_token_id
         flat_image_embeds = image_hidden_states.reshape(-1, image_hidden_states.shape[-1])
-        if flat_image_embeds.shape[0] == 0:
-            return inputs_embeds
+        num_features = flat_image_embeds.shape[0]
+        num_image_tokens = image_mask.sum()
+        # Check before any early return, so a zero on one side is caught too.
         if not is_compiling():
-            # The token count is data dependent, which torch.export cannot guard on, so the
-            # consistency check is eager-only; the merge below never needs it.
-            num_image_tokens = int(image_mask.sum().item())
-            if num_image_tokens == 0:
-                return inputs_embeds
-            if flat_image_embeds.shape[0] != num_image_tokens:
+            if int(num_image_tokens) != num_features:
                 raise ValueError(
-                    f"Number of <image> tokens ({num_image_tokens}) does not match the number of image "
-                    f"feature vectors ({flat_image_embeds.shape[0]})."
+                    f"Number of <image> tokens ({int(num_image_tokens)}) does not match the number of image "
+                    f"feature vectors ({num_features})."
                 )
+        else:
+            # A Python `if` on a runtime value would break the graph, so assert inside it instead.
+            torch._assert_async(
+                num_image_tokens == num_features,
+                "Number of <image> tokens does not match the number of image feature vectors.",
+            )
+        if num_features == 0:
+            return inputs_embeds
         # The k-th <image> position (row-major over the batch) receives the k-th feature vector,
         # exactly like boolean-index assignment, but expressed as gather + where so the graph
         # has no data-dependent shapes and exports to ONNX / torch.export.
         feature_index = (image_mask.reshape(-1).cumsum(0) - 1).clamp_(min=0)
+        # Compiled code may run the assert after the gather, so keep the index in bounds until it raises.
+        # Not before torch 2.9 or in an export, where the assert can be dropped.
+        if is_compiling() and not is_exporting() and torch_version_ge(2, 9):
+            feature_index = feature_index.clamp(max=num_features - 1)
         gathered = flat_image_embeds.to(inputs_embeds.dtype)[feature_index].view_as(inputs_embeds)
         return torch.where(image_mask.unsqueeze(-1), gathered, inputs_embeds)
 

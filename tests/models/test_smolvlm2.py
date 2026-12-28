@@ -469,6 +469,16 @@ class TestSmolVLM2Model(BaseTester):
         self.assert_close(merged[image_mask], image_hidden_states.reshape(-1, config.text_config.hidden_size))
         self.assert_close(merged[~image_mask], inputs_embeds[~image_mask])
 
+    @pytest.mark.parametrize("num_tokens, num_features", [(3, 4), (5, 4), (4, 0), (0, 4)])
+    def test_inputs_merger_mismatch(self, device, dtype, config, torch_optimizer, num_tokens, num_features):
+        model = SmolVLM2Model(config).to(device, dtype).eval()
+        input_ids = torch.tensor([[1] + [config.image_token_id] * num_tokens + [10]], device=device)
+        inputs_embeds = model.text_model.embed_tokens(input_ids)
+        features = torch.randn(1, num_features, config.text_config.hidden_size, device=device, dtype=dtype)
+        merger = torch_optimizer(model.inputs_merger)
+        with pytest.raises((ValueError, RuntimeError), match="<image>"):
+            merger(input_ids, inputs_embeds, features)
+
     def test_text_only(self, device, dtype, config):
         """The model must run without pixel_values (text-only path)."""
         model = SmolVLM2Model(config).to(device, dtype).eval()
