@@ -90,9 +90,17 @@ class SmolVLM2Connector(nn.Module):
 
         Returns:
             Tensor with shape :math:`(B, N / s^2, D \\cdot s^2)`.
+
+        Raises:
+            ValueError: if :math:`N` is not a perfect square, or its square root is not divisible
+                by ``scale_factor``.
         """
         bsz, seq, embed_dim = x.size()
         height = width = int(seq**0.5)
+        if height * width != seq:
+            raise ValueError(f"pixel_shuffle needs a perfect square number of tokens, got {seq}.")
+        if height % scale_factor != 0:
+            raise ValueError(f"Token grid side {height} is not divisible by scale_factor {scale_factor}.")
         x = x.view(bsz, height, width, embed_dim)
         x = x.view(bsz, height, int(width / scale_factor), embed_dim * scale_factor)
         x = x.permute(0, 2, 1, 3)

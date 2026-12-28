@@ -97,6 +97,13 @@ class TestSmolVLM2Connector(BaseTester):
             config.text_config.hidden_size,
         )
 
+    @pytest.mark.parametrize("num_tokens, match", [(10, "perfect square"), (81, "divisible")])
+    def test_exception(self, device, dtype, config, num_tokens, match):
+        connector = SmolVLM2Connector(config).to(device, dtype)
+        x = torch.randn(1, num_tokens, config.vision_config.hidden_size, device=device, dtype=dtype)
+        with pytest.raises(ValueError, match=match):
+            connector.pixel_shuffle(x, 2)
+
     def test_pixel_shuffle_values(self, device, dtype, config):
         """Pixel shuffle must match the HuggingFace SmolVLM reference implementation.
 
