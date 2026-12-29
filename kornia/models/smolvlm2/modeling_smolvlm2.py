@@ -79,6 +79,9 @@ class SmolVLM2Connector(nn.Module):
     def __init__(self, config: SmolVLM2Config) -> None:
         super().__init__()
         self.scale_factor = config.scale_factor
+        grid = config.vision_config.image_size // config.vision_config.patch_size
+        if grid % config.scale_factor != 0:
+            raise ValueError(f"The {grid}x{grid} patch grid is not divisible by scale_factor {config.scale_factor}.")
         self.modality_projection = SmolVLM2SimpleMLP(config)
 
     def pixel_shuffle(self, x: torch.Tensor, scale_factor: int = 2) -> torch.Tensor:
@@ -90,24 +93,26 @@ class SmolVLM2Connector(nn.Module):
             scale_factor: Spatial downsampling factor along each side.
 
         Returns:
-            Tensor with shape :math:`(B, N / s^2, D \\cdot s^2)`.
+            Tensor with shape :math:`(B, \\lceil \\sqrt{N} / s \\rceil^2, D \\cdot s^2)`.
 
         Raises:
-            ValueError: if :math:`N` is not a perfect square, or its square root is not divisible
-                by ``scale_factor``.
+            ValueError: if :math:`N` is not a perfect square.
         """
         bsz, seq, embed_dim = x.size()
         height = width = int(seq**0.5)
         if height * width != seq:
             raise ValueError(f"pixel_shuffle needs a perfect square number of tokens, got {seq}.")
-        if height % scale_factor != 0:
-            raise ValueError(f"Token grid side {height} is not divisible by scale_factor {scale_factor}.")
         x = x.view(bsz, height, width, embed_dim)
+        # Complete the edge blocks with zeros, so that no patch is dropped.
+        pad = -height % scale_factor
+        if pad:
+            x = nn.functional.pad(x, (0, 0, 0, pad, 0, pad))
+            height = width = height + pad
         x = x.view(bsz, height, int(width / scale_factor), embed_dim * scale_factor)
         x = x.permute(0, 2, 1, 3)
         x = x.reshape(bsz, int(width / scale_factor), int(height / scale_factor), embed_dim * (scale_factor**2))
         x = x.permute(0, 2, 1, 3)
-        return x.reshape(bsz, int(seq / (scale_factor**2)), embed_dim * (scale_factor**2))
+        return x.reshape(bsz, (width // scale_factor) ** 2, embed_dim * (scale_factor**2))
 
     def forward(self, image_hidden_states: torch.Tensor) -> torch.Tensor:
         """Downsample vision tokens and project them into the text embedding space."""

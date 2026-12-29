@@ -86,6 +86,7 @@ class TestSmolVLM2Connector(BaseTester):
         grid = 6  # divisible by both scale factors
         embed_dim = config.vision_config.hidden_size
         config.scale_factor = scale_factor
+        config.vision_config.image_size = grid * config.vision_config.patch_size
         connector = SmolVLM2Connector(config).to(device, dtype)
         x = torch.randn(batch_size, grid * grid, embed_dim, device=device, dtype=dtype)
         shuffled = connector.pixel_shuffle(x, scale_factor)
@@ -97,12 +98,30 @@ class TestSmolVLM2Connector(BaseTester):
             config.text_config.hidden_size,
         )
 
-    @pytest.mark.parametrize("num_tokens, match", [(10, "perfect square"), (81, "divisible")])
+    @pytest.mark.parametrize("num_tokens, match", [(10, "perfect square")])
     def test_exception(self, device, dtype, config, num_tokens, match):
         connector = SmolVLM2Connector(config).to(device, dtype)
         x = torch.randn(1, num_tokens, config.vision_config.hidden_size, device=device, dtype=dtype)
         with pytest.raises(ValueError, match=match):
             connector.pixel_shuffle(x, 2)
+
+    def test_pixel_shuffle_pads_edges(self, device, dtype, config):
+        connector = SmolVLM2Connector(config).to(device, dtype)
+        dim = config.vision_config.hidden_size
+        x = torch.randn(1, 16, dim, device=device, dtype=dtype)
+        padded = torch.zeros(1, 6, 6, dim, device=device, dtype=dtype)
+        padded[:, :4, :4] = x.view(1, 4, 4, dim)
+        out = connector.pixel_shuffle(x, 3)
+        assert out.shape == (1, 4, dim * 9)
+        self.assert_close(out, connector.pixel_shuffle(padded.view(1, 36, dim), 3))
+
+    def test_rejects_grid_at_init(self, config):
+        config.scale_factor = 3  # the tiny config has an 8x8 patch grid
+        with pytest.raises(ValueError, match=r"8x8.*scale_factor 3"):
+            SmolVLM2ForConditionalGeneration(config)
+
+    def test_default_grid_accepted(self):
+        assert SmolVLM2Connector(SmolVLM2Config()).scale_factor == 3
 
     def test_pixel_shuffle_values(self, device, dtype, config):
         """Pixel shuffle must match the HuggingFace SmolVLM reference implementation.
