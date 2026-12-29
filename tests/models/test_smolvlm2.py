@@ -479,6 +479,10 @@ class TestSmolVLM2Model(BaseTester):
         with pytest.raises((ValueError, RuntimeError), match="<image>"):
             merger(input_ids, inputs_embeds, features)
 
+    def test_vision_tower_has_no_pooling_head(self, config):
+        model = SmolVLM2Model(config)
+        assert not any(name.startswith("vision_model.head.") for name in model.state_dict())
+
     def test_text_only(self, device, dtype, config):
         """The model must run without pixel_values (text-only path)."""
         model = SmolVLM2Model(config).to(device, dtype).eval()

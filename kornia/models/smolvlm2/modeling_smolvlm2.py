@@ -395,7 +395,7 @@ class SmolVLM2Model(nn.Module):
         self.config = config
         self.image_token_id = config.image_token_id
 
-        self.vision_model = SigLip2VisionModel(config.vision_config)
+        self.vision_model = SigLip2VisionModel(config.vision_config, use_head=False)
         self.connector = SmolVLM2Connector(config)
         self.text_model = SmolVLM2TextModel(config.text_config)
 
