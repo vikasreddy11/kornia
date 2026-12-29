@@ -513,6 +513,14 @@ class SmolVLM2ForConditionalGeneration(nn.Module):
         )
         return self.lm_head(hidden_states)
 
+    def _load_hf_state_dict(self, state_dict: dict[str, torch.Tensor]) -> None:
+        """Load weights named as in the Hugging Face SmolVLM2 checkpoint, failing on any mismatch."""
+        state_dict = dict(state_dict)
+        name = "model.vision_model.embeddings.position_embedding"
+        if name + ".weight" in state_dict:
+            state_dict[name] = state_dict.pop(name + ".weight")
+        self.load_state_dict(state_dict)
+
 
 # Backwards-compatible alias for the previous scaffold symbol.
 SmolVLM2 = SmolVLM2ForConditionalGeneration

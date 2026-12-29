@@ -501,3 +501,21 @@ class TestSmolVLM2Model(BaseTester):
             expected = model(input_ids, pixel_values=pixel_values)
             actual = model_optimized(input_ids, pixel_values=pixel_values)
         self.assert_close(actual, expected)
+
+
+class TestSmolVLM2Loading(BaseTester):
+    def test_load_hf_state_dict(self, config):
+        source = SmolVLM2ForConditionalGeneration(config)
+        target = SmolVLM2ForConditionalGeneration(config)
+        name = "model.vision_model.embeddings.position_embedding"
+        state_dict = source.state_dict()
+        state_dict[name + ".weight"] = state_dict.pop(name)
+
+        target._load_hf_state_dict(state_dict)
+
+        for key, value in source.state_dict().items():
+            self.assert_close(target.state_dict()[key], value)
+
+        state_dict.pop("lm_head.weight")
+        with pytest.raises(RuntimeError, match=r"lm_head\.weight"):
+            target._load_hf_state_dict(state_dict)
