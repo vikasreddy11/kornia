@@ -561,13 +561,14 @@ Augmentations
   intensity and non-rigid children are skipped, so their effect
   stays. Tensor box outputs are axis-aligned enclosures, so a rotation round
   trip does not restore a box.
-- Non-rigid children cannot move coordinate annotations, so a pipeline that
-  contains :class:`kornia.augmentation.RandomElasticTransform`,
-  :class:`kornia.augmentation.RandomThinPlateSpline` or
+- :class:`kornia.augmentation.RandomThinPlateSpline` moves keypoints and boxes with the image.
+  A pipeline that contains :class:`kornia.augmentation.RandomElasticTransform`,
+  :class:`kornia.augmentation.RandomGridDistortion` or
   :class:`kornia.augmentation.RandomFisheye` raises ``NotImplementedError`` on
-  a keypoint or box data key, even at ``p=0``. Elastic and fisheye warps support
-  masks. Fisheye uses nearest sampling with zero padding for masks. Thin-plate
-  spline raises on masks (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
+  a keypoint or box data key, even at ``p=0``. Elastic, grid distortion and
+  fisheye warps support masks. Fisheye uses nearest sampling with zero padding
+  for masks. Thin-plate spline raises on masks
+  (`#4420 <https://github.com/kornia/kornia/issues/4420>`_).
 - Intensity augmentations leave masks unchanged, except
   :class:`kornia.augmentation.RandomErasing`, which erases the same rectangle
   in the mask and fills it with ``0`` (background) whatever ``value`` fills
@@ -674,7 +675,12 @@ Augmentations
   :class:`kornia.augmentation.RandomRotation`, matching
   :func:`kornia.geometry.transform.rotate`, and clockwise with
   :class:`kornia.augmentation.RandomAffine`
-  (`#4408 <https://github.com/kornia/kornia/issues/4408>`_).
+  (`#4408 <https://github.com/kornia/kornia/issues/4408>`_). Constructing
+  :class:`~kornia.augmentation.RandomAffine` or
+  :class:`~kornia.augmentation.RandomAffine3D` with an asymmetric ``degrees``
+  range, or calling :func:`~kornia.geometry.transform.get_affine_matrix2d` or
+  :func:`~kornia.geometry.transform.get_affine_matrix3d` directly with non-zero
+  angles, emits a ``FutureWarning`` ahead of the planned sign flip.
 - A 2D intensity augmentation whose arithmetic assumes unit-range images clamps
   its input into ``[0, 1]`` before operating, and clamps its output too. This
   includes colour adjustments, illumination, snow, JPEG and histogram
@@ -706,12 +712,14 @@ Augmentations
 Randomness in augmentations
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-- Parameters are drawn from torch's global generator, on the CPU by default
-  whatever the image device, so ``torch.manual_seed`` reproduces a run for the
-  same configuration, inputs, device and dtype. There is no per-instance
-  ``generator=``: standard augmentation forwards warn and ignore unknown
-  keywords, ``generator=`` included, while mix forwards reject them
-  (`#4427 <https://github.com/kornia/kornia/issues/4427>`_). Under a
+- Parameters use torch's global generator unless ``set_generator(g)`` binds an explicit stream or a forward/
+  parameter-sampling call supplies ``generator=g``. The explicit stream is passed to random draws without
+  swapping or reseeding global state. The default ``None`` path retains its seeded draw order. Sampling is
+  normally on CPU whatever the image device; the generator must match the sampling device. Constructors
+  retain their existing signatures. For standard augmentations, unknown keyword overrides emit ``FutureWarning``
+  and are ignored; mix augmentations such as ``RandomMixUpV2`` forward their arguments directly and raise
+  ``TypeError`` for unknown names (`#4427 <https://github.com/kornia/kornia/issues/4427>`_). See
+  :doc:`/augmentation.base` for the supported surfaces and explicit-stream limitations. Under a
   :class:`torch.utils.data.DataLoader`, a ``worker_init_fn`` that reseeds
   every worker to the same value duplicates the augmentations across workers
   (see `Randomness in multi-process data loading
@@ -1523,8 +1531,8 @@ Quick self-review for generated code, most common first:
 15. Assuming one rotation direction across the augmentations — a positive
     ``degrees`` on ``RandomAffine`` turns the image clockwise, on
     ``RandomRotation`` counter-clockwise.
-16. Expecting ``RandomElasticTransform``, ``RandomThinPlateSpline`` or
-    ``RandomFisheye`` to move boxes and keypoints with the image — they do not.
+16. Expecting ``RandomElasticTransform`` or ``RandomFisheye`` to move boxes
+    and keypoints with the image — they raise on those keys.
 17. Feeding mean/std-normalized or otherwise out-of-``[0, 1]`` tensors
     through a range-dependent intensity augmentation — input clamping discards
     out-of-range information and can produce zeros for an all-negative image.
