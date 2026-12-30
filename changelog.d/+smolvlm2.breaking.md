@@ -8,5 +8,5 @@ placeholder scaffold from #3475, whose `forward(image_features, text_features)` 
 at `<image>` placeholder positions. New public API in `kornia.models.smolvlm2`: `SmolVLM2Config`,
 `SmolVLM2TextConfig`, `SmolVLM2Model`, `SmolVLM2ForConditionalGeneration`, and `SmolVLM2Connector`. With the same
 weights, the decoder is bit-identical to `transformers` `LlamaModel` (a Llama state dict loads with
-`strict=True`) and the connector to the HF `SmolVLMConnector`; weight loading and NaViT variable resolution are
-follow-ups (#3770).
+`strict=True`) and the connector to the HF `SmolVLMConnector`; a public pretrained-weight loader and NaViT variable
+resolution are follow-ups.
