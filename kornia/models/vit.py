@@ -178,7 +178,36 @@ class PatchEmbedding(nn.Module):
         self.positions = nn.Parameter(torch.randn(feat_size + 1, out_channels))
 
     def _compute_feats_dims(self, image_size: tuple[int, int, int]) -> tuple[int, tuple[int, int]]:
-        out = self.backbone(torch.zeros(1, *image_size)).detach()
+        # A synthetic forward must not update training state. Restore each flag to preserve mixed modes.
+        backbone = self.backbone
+        modes = [(module, module.training) for module in backbone.modules()] if isinstance(backbone, nn.Module) else []
+        device: torch.device | None = None
+        dtype: torch.dtype | None = None
+        if isinstance(backbone, nn.Module):
+            first_tensor = next(backbone.parameters(), None)
+            if first_tensor is None:
+                first_tensor = next(backbone.buffers(), None)
+            if first_tensor is not None:
+                device = first_tensor.device
+            float_tensor = next((p for p in backbone.parameters() if p.is_floating_point()), None)
+            if float_tensor is None:
+                float_tensor = next((b for b in backbone.buffers() if b.is_floating_point()), None)
+            if float_tensor is not None:
+                dtype = float_tensor.dtype
+        try:
+            for module, _ in modes:
+                module.training = False
+            with torch.no_grad():
+                try:
+                    out = backbone(torch.zeros(1, *image_size, device=device, dtype=dtype))
+                except (RuntimeError, TypeError):
+                    if dtype is None or dtype == torch.get_default_dtype():
+                        raise
+                    # Fall back to the default dtype when a mixed-dtype backbone expects it.
+                    out = backbone(torch.zeros(1, *image_size, device=device))
+        finally:
+            for module, training in modes:
+                module.training = training
         return out.shape[-3], (out.shape[-2], out.shape[-1])
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -225,7 +254,8 @@ class VisionTransformer(nn.Module):
         dropout_rate: dropout rate.
         dropout_attn: attention dropout rate.
         backbone: an nn.Module to compute the image patches embeddings, as a :math:`(B, D, h, w)` map. The position
-            embeddings are sized from its output for an ``image_size`` input.
+            embeddings are sized by probing an ``image_size`` input in evaluation mode. The backbone must give
+            the same patch grid in training and evaluation modes for that input size.
 
     Example:
         >>> img = torch.rand(1, 3, 224, 224)
@@ -323,6 +353,9 @@ class VisionTransformer(nn.Module):
             variant: ViT model variant e.g. ``vit_b/16``.
             pretrained: whether to load pre-trained AugReg weights.
             kwargs: other keyword arguments that will be passed to :func:`kornia.models.vit.VisionTransformer`.
+                ``patch_size``, ``embed_dim``, ``depth`` and ``num_heads`` replace the values of the variant when
+                ``pretrained=False``. With ``pretrained=True`` they are ignored and the variant's values are used,
+                because the weights only fit that architecture.
 
         Returns:
             The respective ViT model, in evaluation mode when ``pretrained=True`` loads weights and in training mode
@@ -343,9 +376,10 @@ class VisionTransformer(nn.Module):
             "vit_l": {"embed_dim": 1024, "depth": 24, "num_heads": 16},
             "vit_h": {"embed_dim": 1280, "depth": 32, "num_heads": 16},
         }[model_type]
-        kwargs.update(model_config, patch_size=patch_size)
-
-        model = VisionTransformer(**kwargs)
+        model_config["patch_size"] = patch_size
+        # The checkpoint defines the architecture of a pretrained model. Another num_heads would load without an error
+        # and change the output. Without weights, the variant only fills the arguments the caller leaves out.
+        model = VisionTransformer(**({**kwargs, **model_config} if pretrained else {**model_config, **kwargs}))
 
         if pretrained:
             url = _get_weight_url(variant)

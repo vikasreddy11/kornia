@@ -22,6 +22,7 @@ import torch
 from kornia.augmentation.random_generator.base import RandomGeneratorBase
 from kornia.augmentation.utils import _common_param_check
 from kornia.augmentation.utils.helpers import _constant_tensor
+from kornia.augmentation.utils.random import _with_generator
 from kornia.geometry.bbox import bbox_generator
 from kornia.geometry.transform.affwarp import _side_to_image_size
 
@@ -61,7 +62,10 @@ class ResizeGenerator(RandomGeneratorBase):
         self.device = device
         self.dtype = dtype
 
-    def forward(self, batch_shape: Tuple[int, ...], same_on_batch: bool = False) -> Dict[str, torch.Tensor]:
+    @_with_generator
+    def forward(
+        self, batch_shape: Tuple[int, ...], same_on_batch: bool = False, *, generator: torch.Generator | None = None
+    ) -> Dict[str, torch.Tensor]:
         batch_size = batch_shape[0]
         _common_param_check(batch_size, same_on_batch)
         _device = self.device
@@ -83,15 +87,14 @@ class ResizeGenerator(RandomGeneratorBase):
         ).repeat(batch_size, 1, 1)
 
         if isinstance(self.output_size, int):
-            aspect_ratio = w / h
-            output_size = _side_to_image_size(self.output_size, aspect_ratio, self.side)
+            output_size = _side_to_image_size(self.output_size, h, w, self.side)
         else:
             output_size = self.output_size
 
         if not (
             len(output_size) == 2
-            and isinstance(output_size[0], (int,))
-            and isinstance(output_size[1], (int,))
+            and isinstance(output_size[0], (int, torch.SymInt))
+            and isinstance(output_size[1], (int, torch.SymInt))
             and output_size[0] > 0
             and output_size[1] > 0
         ):

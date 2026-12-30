@@ -20,6 +20,7 @@ from typing import Any, Dict, Optional, Tuple, Union
 import torch
 
 from kornia.augmentation._2d.base import AugmentationBase2D
+from kornia.augmentation.utils.random import _generator_kwargs
 from kornia.constants import Resample
 from kornia.core.utils import _to_device_nonblocking
 from kornia.geometry.boxes import Boxes
@@ -111,9 +112,11 @@ class RandomElasticTransform(AugmentationBase2D):
     def generate_parameters(self, shape: Tuple[int, ...]) -> Dict[str, torch.Tensor]:
         B, _, H, W = shape
         if self.same_on_batch:
-            noise = torch.rand(1, 2, H, W, device=self.device, dtype=self.dtype).expand(B, 2, H, W)
+            noise = torch.rand(
+                1, 2, H, W, device=self.device, dtype=self.dtype, **_generator_kwargs(self._generator)
+            ).expand(B, 2, H, W)
         else:
-            noise = torch.rand(B, 2, H, W, device=self.device, dtype=self.dtype)
+            noise = torch.rand(B, 2, H, W, device=self.device, dtype=self.dtype, **_generator_kwargs(self._generator))
         return {"noise": noise * 2 - 1}
 
     def apply_transform(
@@ -150,7 +153,11 @@ class RandomElasticTransform(AugmentationBase2D):
         flags: Dict[str, Any],
         transform: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Process masks corresponding to the inputs that are transformed."""
+        """Warp masks with the module's corner alignment unless the caller overrides it."""
+        # The container sends None by default. Passing it on would scale x displacements by W/2
+        # even when the image uses (W - 1)/2, and likewise for y.
+        if flags["align_corners"] is None:
+            flags = {**flags, "align_corners": self.flags["align_corners"]}
         return self.apply_transform(input, params=params, flags=flags, transform=transform)
 
     def apply_transform_box(

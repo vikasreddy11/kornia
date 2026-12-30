@@ -213,6 +213,8 @@ def torch_optimizer(optimizer_backend):
         return lambda x: x
 
     if optimizer_backend == "jit":
+        if not hasattr(torch.jit, "script"):
+            pytest.skip("PyTorch 2.16 removed torch.jit.script")
         return torch.jit.script
 
     torch._dynamo.reset()
@@ -1215,7 +1217,7 @@ def skip_doctests_needing_downloads(request, monkeypatch):
     """Skip doctests that would download pretrained weights.
 
     A dozen docstring examples in ``kornia/`` build pretrained models, which on a
-    cold cache turns ``pixi run doctest`` into an ~838 MB download. The guard
+    cold cache turns ``pixi run doctest`` into a ~950 MB download. The guard
     patches the download primitives, which run only on a cache miss, so an
     example whose weights are already present still runs for real.
 

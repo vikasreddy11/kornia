@@ -305,9 +305,10 @@ class SigLip2VisionModel(nn.Module):
 
     Args:
         config: Vision encoder configuration.
+        use_head: Whether to build the attention pooling head. Without it, the pooled output is ``None``.
     """
 
-    def __init__(self, config: SigLip2VisionConfig) -> None:
+    def __init__(self, config: SigLip2VisionConfig, use_head: bool = True) -> None:
         super().__init__()
         self.config = config
         self.embeddings = SigLip2VisionEmbeddings(config)
@@ -317,14 +318,14 @@ class SigLip2VisionModel(nn.Module):
         self.post_layernorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
 
         # head: multi-head attention pooling - [batch_size, hidden_size]
-        self.head = SigLip2MultiheadAttentionPoolingHead(config)
+        self.head = SigLip2MultiheadAttentionPoolingHead(config) if use_head else None
 
     def forward(
         self,
         pixel_values: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         output_hidden_states: bool = False,
-    ) -> tuple[torch.Tensor, ...]:
+    ) -> tuple[Optional[torch.Tensor], ...]:
         """Forward pass.
 
         Args:
@@ -361,7 +362,9 @@ class SigLip2VisionModel(nn.Module):
         last_hidden_state = self.post_layernorm(last_hidden_state)
 
         # pool: multi-head attention pooling - [batch_size, hidden_size]
-        pooled_output = self.head(last_hidden_state, attention_mask=attention_mask)
+        pooled_output = None
+        if self.head is not None:
+            pooled_output = self.head(last_hidden_state, attention_mask=attention_mask)
 
         if output_hidden_states:
             return (pooled_output, last_hidden_state, encoder_outputs[1])

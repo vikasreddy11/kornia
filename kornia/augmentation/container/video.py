@@ -24,6 +24,12 @@ import kornia.augmentation as K
 from kornia.augmentation.base import _AugmentationBase
 from kornia.augmentation.container.base import SequentialBase
 from kornia.augmentation.container.image import ImageSequential, _get_new_batch_shape
+from kornia.augmentation.container.ops import (
+    _tps_state_from_extra_args,
+    _TPSFrameState,
+    _validate_extra_args,
+    _with_tps_state,
+)
 from kornia.augmentation.utils.helpers import (
     _frame_boxes,
     _frame_keypoints,
@@ -31,6 +37,7 @@ from kornia.augmentation.utils.helpers import (
     _video_boxes,
     _video_keypoints,
 )
+from kornia.augmentation.utils.random import _with_generator
 from kornia.core.utils import is_exporting
 from kornia.geometry.boxes import Boxes, VideoBoxes
 from kornia.geometry.keypoints import Keypoints, VideoKeypoints
@@ -82,8 +89,8 @@ class VideoSequential(ImageSequential):
         - like :class:`~kornia.augmentation.container.ImageSequential`, this container takes image tensors only: it has
           no ``data_keys`` and no ``.transform_matrix`` attribute. Register a ``VideoSequential`` as a child of
           :class:`~kornia.augmentation.container.AugmentationSequential` to augment video masks, boxes and keypoints
-          alongside the clip. For video boxes, use ``bbox`` vertices with shape ``(B, T, N, 4, 2)``;
-          coordinate keys ``bbox_xyxy`` and ``bbox_xywh`` do not accept ``(B, T, N, 4)`` tensors.
+          alongside the clip. For video boxes, use ``bbox_edge`` or ``bbox_index`` for ``(B, T, N, 4, 2)`` corners.
+          Only ``bbox_xyxy_edge`` and ``bbox_xyxy_index`` also accept ``(B, T, N, 4)`` tensors.
 
     See Also:
         - :class:`~kornia.augmentation.container.ImageSequential`: applies the same kind of sequence to images.
@@ -204,6 +211,10 @@ class VideoSequential(ImageSequential):
         if same_on_frame:
             return self.__repeat_param_across_channels__(v, frame_num)
         if same_on_batch:
+            # Gaussian noise stores one shared map, rather than one row per frame. Expand that
+            # singleton over all flattened frames; repeating it only B times gives the wrong batch size.
+            if v.shape[0] == 1:
+                return v.expand(batch_shape[0] * frame_num, *v.shape[1:])
             return v.unsqueeze(1).repeat(1, batch_shape[0], *([1] * (v.ndim - 1))).reshape(-1, *v.shape[1:])
         return v
 
@@ -214,7 +225,7 @@ class VideoSequential(ImageSequential):
         :meth:`__broadcast_param__` over axis 0 would repeat the mixes instead of the frames. ``mix_pairs`` also
         holds video indices, which must become indices into the ``B * T`` flattened frames. Frame ``t`` of a video
         is mixed with frame ``t`` of its partner video, so all frames of a video cut the same box from the same
-        partner.
+        partner. Shape metadata has no per-video axis.
 
         Args:
             params: Parameters drawn for the ``B`` videos; updated in place to cover the ``B * T`` frames.
@@ -233,16 +244,16 @@ class VideoSequential(ImageSequential):
             elif key == "batch_prob":
                 # (B,) => (B * T,)
                 params[key] = self.__repeat_param_across_channels__(value, frame_num)
-            # ``image_shape`` is the (H, W) of every image and ``forward_input_shape`` / ``video_batch_size`` are
-            # metadata: none of them has a per-video axis, so they stay as drawn.
 
     @staticmethod
     def _batch_index_param(module: nn.Module) -> Optional[str]:
-        """Name the parameter of a mix augmentation that holds indices into the image batch.
+        """Name the parameter of an augmentation that holds indices into the image batch.
 
         Along its first axis the parameter has one row per image, and its values index the batch as well. Drawn per
         video, those values are video indices, which must become indices into the ``B * T`` flattened frames.
         """
+        if isinstance(module, K.RandomChannelDropout):
+            return "batch_idx"
         if isinstance(module, K.RandomMixUpV2):
             return "mixup_pairs"
         if isinstance(module, K.PatchMix):
@@ -306,11 +317,15 @@ class VideoSequential(ImageSequential):
 
         return input
 
-    def forward_parameters(self, batch_shape: torch.Size) -> List[ParamItem]:
+    @_with_generator
+    def forward_parameters(
+        self, batch_shape: torch.Size, *, generator: torch.Generator | None = None
+    ) -> List[ParamItem]:
         """Generate per-module parameters for video inputs.
 
         Args:
             batch_shape: Video batch shape, typically 5D.
+            generator: Optional call-local stream; otherwise use the configured or global stream.
 
         Returns:
             Parameter list aligned with execution order, with values broadcast
@@ -318,6 +333,7 @@ class VideoSequential(ImageSequential):
         """
         frame_num = batch_shape[self._temporal_channel]
         original_batch_size = batch_shape[0]
+        flat_batch_size = original_batch_size * frame_num
         named_modules = self.get_forward_sequence()
         # Got param generation shape to (B, C, H, W). Ignoring T.
         batch_shape = self.__infer_channel_exclusive_batch_shape__(batch_shape, self._temporal_channel)
@@ -327,8 +343,9 @@ class VideoSequential(ImageSequential):
             if isinstance(module, (K.RandomCrop, _AugmentationBase, K.MixAugmentationBaseV2)):
                 batch_index_param = self._batch_index_param(module)
                 is_cutmix = isinstance(module, K.RandomCutMixV2)
-                # A mix pairs the images of a batch with each other, so it needs one draw per video, or per frame with
-                # same_on_frame=False, never a shared one. Its own generator applies same_on_batch.
+                # Batch indices need one row per video, or per frame with same_on_frame=False, even when the random
+                # values are shared. The generator applies same_on_batch; sharing dropout's destination index would
+                # overwrite only the first frame instead of the chosen channels of every frame.
                 is_same_on_batch = (
                     getattr(module, "same_on_batch", False) and batch_index_param is None and not is_cutmix
                 )
@@ -340,9 +357,17 @@ class VideoSequential(ImageSequential):
                 elif is_same_on_batch:
                     mod_shape = torch.Size([frame_num, *batch_shape[1:]])
                 else:
-                    mod_shape = torch.Size([batch_shape[0] * frame_num, *batch_shape[1:]])
+                    mod_shape = torch.Size([flat_batch_size, *batch_shape[1:]])
 
                 mod_param = module.forward_parameters(mod_shape)
+
+                if isinstance(mod_param, dict) and (self.same_on_frame or is_same_on_batch):
+                    input_shape = mod_param.get("forward_input_shape")
+                    if input_shape is not None:
+                        # Replay needs the flattened batch size and the child's canvas, including crop padding.
+                        mod_param["forward_input_shape"] = torch.cat(
+                            (input_shape.new_full((1,), flat_batch_size), input_shape[1:])
+                        )
 
                 if isinstance(mod_param, dict) and self.same_on_frame and is_cutmix:
                     self._record_video_batch_size(mod_param, original_batch_size)
@@ -353,10 +378,7 @@ class VideoSequential(ImageSequential):
                         # TODO: revise ColorJiggle and ColorJitter order param in the future to align the standard.
                         if k == "order" and isinstance(module, (K.ColorJiggle, K.ColorJitter)):
                             continue
-                        if k == "video_batch_size":
-                            continue
-                        if k == "forward_input_shape":
-                            mod_param.update({k: v})
+                        if k in ("forward_input_shape", "video_batch_size"):
                             continue
                         mod_param[k] = self.__broadcast_param__(
                             v, batch_shape, frame_num, self.same_on_frame, is_same_on_batch
@@ -371,7 +393,7 @@ class VideoSequential(ImageSequential):
             elif isinstance(module, (SequentialBase,)):
                 # Frames are flattened to (B * T, ...) before the nested container runs, so it
                 # needs one draw per frame, like the unnested branch above.
-                seq_param = module.forward_parameters(torch.Size([batch_shape[0] * frame_num, *batch_shape[1:]]))
+                seq_param = module.forward_parameters(torch.Size([flat_batch_size, *batch_shape[1:]]))
                 self._record_video_batch_size(seq_param, original_batch_size)
                 if self.same_on_frame:
                     raise ValueError("nn.Sequential is currently unsupported for ``same_on_frame``.")
@@ -401,9 +423,17 @@ class VideoSequential(ImageSequential):
         frame_num: int = input.size(self._temporal_channel)
         input = self._input_shape_convert_in(input, frame_num)
 
+        tps_state = _tps_state_from_extra_args(extra_args)
+        publish_tps = False
+        if tps_state is None and any(isinstance(child, K.RandomThinPlateSpline) for child in self.modules()):
+            tps_state = _TPSFrameState()
+            extra_args = _with_tps_state(_validate_extra_args(self, extra_args, params), tps_state)
+            publish_tps = True
         input = super().transform_inputs(input, params, extra_args=extra_args)
-
-        return self._input_shape_convert_back(input, frame_num)
+        output = self._input_shape_convert_back(input, frame_num)
+        if publish_tps and tps_state is not None:
+            tps_state.publish()
+        return output
 
     def inverse_inputs(
         self, input: torch.Tensor, params: List[ParamItem], extra_args: Optional[Dict[str, Any]] = None
@@ -590,8 +620,14 @@ class VideoSequential(ImageSequential):
 
         return self.inverse_inputs(input, params, extra_args=extra_args)
 
+    @_with_generator
     def forward(
-        self, input: torch.Tensor, params: Optional[List[ParamItem]] = None, extra_args: Optional[Dict[str, Any]] = None
+        self,
+        input: torch.Tensor,
+        params: Optional[List[ParamItem]] = None,
+        extra_args: Optional[Dict[str, Any]] = None,
+        *,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """Define the video computation performed."""
         if len(input.shape) != 5:

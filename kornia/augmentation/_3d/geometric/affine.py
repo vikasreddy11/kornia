@@ -16,6 +16,7 @@
 #
 
 import math
+import warnings
 from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
@@ -23,8 +24,21 @@ import torch
 from kornia.augmentation import random_generator as rg
 from kornia.augmentation._3d.geometric.base import GeometricAugmentationBase3D
 from kornia.constants import Resample
-from kornia.core.utils import _to_device_nonblocking
-from kornia.geometry.transform.imgwarp import get_affine_matrix3d, warp_affine3d
+from kornia.core.check import _check_async
+from kornia.core.utils import _to_device_nonblocking, _torch_grid_sample, is_compiling
+from kornia.geometry.transform.imgwarp import (
+    _get_affine_matrix3d,
+    _pad_one_pixel_axes,
+    _warp_affine3d_with_grid,
+    warp_affine3d,
+)
+
+_RANDOM_AFFINE3D_ROTATION_SIGN_MESSAGE = (
+    "Constructing `RandomAffine3D` with an asymmetric `degrees` range currently negates the sampled angles relative "
+    "to `RandomRotation3D` and `rotate3d`. A future minor release will drop the negation so positive angles follow "
+    "the right-hand rule like `RandomRotation3D` and `rotate3d`; replace each asymmetric `(a, b)` range with "
+    "`(-b, -a)` after the flip to keep the current direction (kornia#4408)."
+)
 
 
 class RandomAffine3D(GeometricAugmentationBase3D):
@@ -87,6 +101,16 @@ class RandomAffine3D(GeometricAugmentationBase3D):
         - a two-value ``scale=(a, b)`` is isotropic: one factor per sample is drawn from ``[a, b]`` and applied
           to all three axes, as the 2D :class:`~kornia.augmentation.RandomAffine` does. The three-pair form
           ``((a, b), (c, d), (e, f))`` draws each axis independently.
+        - in :class:`~kornia.augmentation.container.AugmentationSequential` with ``data_keys=["input", "mask"]``,
+          a categorical mask of shape ``(B, 1, D, H, W)`` follows the volume's sampling grid with nearest
+          interpolation. Replaying the pair with ``params=`` uses the same per-sample decisions.
+
+    .. warning::
+        Constructing ``RandomAffine3D`` with an asymmetric ``degrees`` range emits a ``FutureWarning``: a future minor
+        release will drop the internal angle negation so positive angles follow the right-hand rule like
+        :class:`RandomRotation3D` and :func:`~kornia.geometry.transform.rotate3d`
+        (`#4408 <https://github.com/kornia/kornia/issues/4408>`_). Symmetric ranges draw the same distribution before
+        and after the flip and do not warn.
 
     See Also:
         - :class:`RandomRotation3D`: samples a 3D rotation without translation, scale or shear.
@@ -165,6 +189,14 @@ class RandomAffine3D(GeometricAugmentationBase3D):
 
         self.flags = {"resample": Resample.get(resample), "align_corners": align_corners}
         self._param_generator = rg.AffineGenerator3D(degrees, translate, scale, shears)
+        if not torch.jit.is_scripting() and not torch.jit.is_tracing() and not is_compiling():
+            samplers = (
+                self._param_generator.yaw_sampler,
+                self._param_generator.pitch_sampler,
+                self._param_generator.roll_sampler,
+            )
+            if any(s.low.device.type != "meta" and bool((s.low + s.high != 0).any()) for s in samplers):
+                warnings.warn(_RANDOM_AFFINE3D_ROTATION_SIGN_MESSAGE, FutureWarning, stacklevel=2)
 
     def compute_transformation(
         self, input: torch.Tensor, params: Dict[str, torch.Tensor], flags: Dict[str, Any]
@@ -172,7 +204,7 @@ class RandomAffine3D(GeometricAugmentationBase3D):
         # Inline ``deg2rad`` so the trace lowers to plain multiply (legacy ONNX has
         # no symbolic for ``aten::deg2rad`` at opset 20).
         deg2rad_factor: float = math.pi / 180.0
-        transform: torch.Tensor = get_affine_matrix3d(
+        transform: torch.Tensor = _get_affine_matrix3d(
             params["translations"],
             params["center"],
             params["scale"],
@@ -204,3 +236,47 @@ class RandomAffine3D(GeometricAugmentationBase3D):
             flags["resample"].name.lower(),
             align_corners=flags["align_corners"],
         )
+
+    def _transform_pair(
+        self,
+        input: torch.Tensor,
+        mask: torch.Tensor,
+        params: Dict[str, torch.Tensor],
+        image_args: Dict[str, Any],
+        mask_args: Dict[str, Any],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Sample a volume and its categorical mask at the same voxel coordinates."""
+        if input.ndim != 5 or mask.shape != (input.shape[0], 1, *input.shape[-3:]) or mask.device != input.device:
+            raise ValueError("A volume mask must have shape (B, 1, D, H, W) matching the volume on the same device.")
+        self.validate_tensor(input)
+        align = image_args.get("align_corners", self.flags["align_corners"])
+        if (
+            Resample.get(mask_args.get("resample", Resample.NEAREST)) != Resample.NEAREST
+            or mask_args.get("align_corners") not in (None, align)
+            or mask_args.keys() - {"resample", "align_corners"}
+        ):
+            raise ValueError("A categorical volume mask uses nearest sampling and the volume's affine parameters.")
+
+        # Recomputing the matrix from float32 mask data misses the rounding of a half-precision image.
+        params, flags = self._process_kwargs_to_params_and_flags(params, self.flags, **image_args)
+        matrix = self.generate_transformation_matrix(input, params, flags)
+        volume, grid = _warp_affine3d_with_grid(
+            input, matrix[:, :3], input.shape[-3:], flags["resample"].name.lower(), "zeros", align
+        )
+        labels = mask
+        if grid is not None:
+            source = mask.to(grid.dtype)
+            # An earlier child can narrow the volume after the container checked the labels.
+            if mask.dtype == torch.float64 and grid.dtype == torch.float32:
+                _check_async((source == mask).all(), "Volume mask labels must be exactly representable in float32.")
+            if align:
+                source = _pad_one_pixel_axes(source, "zeros")
+            labels = _torch_grid_sample(source, grid, mode="nearest", align_corners=align).to(mask.dtype)
+            # Release the three-coordinate grid before allocating the blended volume.
+            del grid, source
+        if self.p != 1.0 or self.p_batch != 1.0:
+            gate = self._gate(params)
+            volume = self._blend_by_prob(volume, input, gate)
+            labels = self._blend_by_prob(labels, mask, gate)
+        self._commit_state(transform_matrix=matrix)
+        return volume, labels

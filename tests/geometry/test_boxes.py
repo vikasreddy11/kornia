@@ -29,6 +29,7 @@ import torch
 from kornia.core._compat import torch_version_lt
 from kornia.core.check import are_checks_enabled, disable_checks, enable_checks
 from kornia.geometry import boxes as boxes_module
+from kornia.geometry._coordinate import _pixel_centre_matrix_to_edge_frame
 from kornia.geometry.bbox import bbox_to_mask, bbox_to_mask3d, infer_bbox_shape, infer_bbox_shape3d
 from kornia.geometry.boxes import Boxes, Boxes3D, VideoBoxes
 from kornia.geometry.linalg import transform_points
@@ -37,6 +38,7 @@ from testing.base import (
     DYNAMO_UNAVAILABLE_REASON,
     BaseTester,
     dynamo_is_available,
+    host_synchronizations,
     raises_value_check,
     skip_unsupported_autocast,
 )
@@ -580,9 +582,9 @@ class TestBoxes2D(BaseTester):
         self.assert_close(heights, expected_heights, atol=0.0, rtol=0.0)
         self.assert_close(widths, expected_widths, atol=0.0, rtol=0.0)
 
-    def test_wart_vertices_export_is_exclusive_for_inclusive_bbox_consumers_4009(self, device, dtype):
-        # Wart pin for kornia#4009: vertices is an exclusive export, while
-        # infer_bbox_shape reads vertices as inclusive and therefore adds one per axis.
+    def test_convention_vertices_export_is_exclusive_for_inclusive_bbox_consumers_4009(self, device, dtype):
+        # Convention pin (kornia#4009, by design in kornia#6710): vertices is an exclusive export, while
+        # infer_bbox_shape reads pixel-index corners and therefore adds one per axis.
         boxes = Boxes.from_tensor(torch.tensor([[1.0, 2.0, 5.0, 4.0]], device=device, dtype=dtype), mode="xyxy")
         heights, widths = infer_bbox_shape(boxes.to_tensor("vertices"))
         self.assert_close(heights, torch.tensor([3.0], device=device, dtype=dtype), atol=0.0, rtol=0.0)
@@ -710,9 +712,9 @@ class TestBoxes2D(BaseTester):
         expected_export = torch.tensor([[[2.5, 2.0], [6.5, 2.0], [6.5, 3.0], [2.5, 3.0]]], device=device, dtype=dtype)
         self.assert_close(sheared.to_tensor("vertices"), expected_export, atol=0.0, rtol=0.0)
 
-    def test_wart_constructor_and_from_tensor_have_different_integer_policies_4012(self, device):
-        # Wart pin for kornia#4012: the constructor rejects integer coordinates,
-        # while from_tensor silently casts them to the default dtype.
+    def test_convention_constructor_rejects_integers_from_tensor_casts_4012(self, device):
+        # Convention (kornia#4012): the constructor rejects integer coordinates unless
+        # raise_if_not_floating_point=False, while from_tensor casts them to the default dtype.
         vertices = torch.tensor([[[1, 2], [4, 2], [4, 3], [1, 3]]], device=device)
         with pytest.raises(ValueError, match="floating point"):
             Boxes(vertices)
@@ -2232,9 +2234,27 @@ class TestBoxes2D(BaseTester):
         with pytest.warns(DeprecationWarning, match=r"size=\(height, width\)"):
             self.assert_close(method, bbox_to_mask(inclusive, 5, 3), atol=0.0, rtol=0.0)
 
-    def test_wart_to_mask_rounds_the_exclusive_export_half_open_4015(self, device, dtype):
-        # Wart pin for kornia#4015: the fractional box [1.4, 3.6) x [1.4, 2.6) exports as xyxy
-        # [1.4, 1.4, 3.6, 2.6], rounds to [1, 1, 4, 3], and fills the half-open ranges: six pixels,
+    def test_convention_mask_large_integer_edges_4015(self, device, dtype):
+        # Subtracting 0.5 from 129 in bfloat16 rounds to 128. Column 128 must remain inside.
+        box = torch.tensor([[128, 0, 129, 1]], device=device, dtype=dtype)
+        expected = box.new_zeros(1, 1, 130)
+        expected[..., 128] = 1
+        self.assert_close(Boxes.from_tensor(box).to_mask(1, 130), expected)
+
+    def test_convention_mask_bounds_preserve_float32_integer_edges_4015(self, device):
+        # At 2**23, float32 still represents consecutive integer columns but no longer half steps.
+        bounds = torch.tensor([8388608.0, 8388609.0], device=device, dtype=torch.float32)
+        self.assert_close(boxes_module._mask_bounds(bounds), bounds, atol=0, rtol=0)
+
+    def test_convention_mask_half_pixel_ties_4015(self, device, dtype):
+        # Adjacent half-open intervals each contain exactly one centre, including the left endpoint.
+        edges = torch.tensor([[0.5, 0.5, 1.5, 1.5], [1.5, 0.5, 2.5, 1.5]], device=device, dtype=dtype)
+        expected = edges.new_tensor([[[1, 0, 0], [0, 0, 0]], [[0, 1, 0], [0, 0, 0]]])
+        self.assert_close(Boxes.from_tensor(edges).to_mask(2, 3), expected)
+
+    def test_convention_to_mask_includes_centres_in_half_open_bounds_4015(self, device, dtype):
+        # The fractional box [1.4, 3.6) x [1.4, 2.6) exports as xyxy
+        # [1.4, 1.4, 3.6, 2.6], has slice bounds [1, 1, 4, 3], and fills the half-open ranges: six pixels,
         # where bbox_to_mask, reading the same corners as inclusive, fills two (test_bbox.py). A box entirely
         # outside the image is clamped onto the border and fills nothing, and a box that requires grad is rejected.
         boxes = torch.tensor([[[1.4, 1.4], [3.6, 1.4], [3.6, 2.6], [1.4, 2.6]]], device=device, dtype=dtype)
@@ -2355,17 +2375,17 @@ class TestExclusiveStorage6710(BaseTester):
             to_centres = torch.eye(size, device=device, dtype=working)
             to_edges[:-1, -1] = 0.5
             to_centres[:-1, -1] = -0.5
-            converted = boxes_module._pixel_centre_matrix_to_edge_frame(matrix, dtype)
+            converted = _pixel_centre_matrix_to_edge_frame(matrix, dtype)
             assert converted.dtype == working
             self.assert_close(converted, to_edges @ matrix.to(working) @ to_centres)
-            self.assert_close(boxes_module._pixel_centre_matrix_to_edge_frame(matrix[0], dtype), converted[0])
+            self.assert_close(_pixel_centre_matrix_to_edge_frame(matrix[0], dtype), converted[0])
 
     def test_frame_conversion_keeps_a_translation_far_below_one_half(self, device):
         # The frame correction of an identity is zero, and it is formed before it meets the translation: subtracting
         # one half from 2**-27 first, then adding it back, rounded the translation away in float32.
         matrix = torch.eye(3, device=device)
         matrix[0, 2] = 2.0**-27
-        converted = boxes_module._pixel_centre_matrix_to_edge_frame(matrix, torch.float32)
+        converted = _pixel_centre_matrix_to_edge_frame(matrix, torch.float32)
         self.assert_close(converted, matrix, atol=0.0, rtol=0.0)
 
     def test_convention_perspective_moves_the_vertices_as_their_centre_frame_points(self, device, dtype):
@@ -2408,6 +2428,7 @@ class TestExclusiveStorage6710(BaseTester):
             expected_moved = [[2.0, 4.0, 6.0, 9.0, 9.0, 15.0]]
         state = dict(current.__dict__)
         del state["_inclusive"]
+        state.pop("_index_frame", None)
         legacy = type(current).__new__(type(current))
         legacy.__setstate__(state)
         assert legacy._inclusive
@@ -2718,6 +2739,49 @@ class TestBbox3D(BaseTester):
         with pytest.raises(ValueError, match="non-finite coordinates"):
             import_boxes(invalid)
         assert torch.isnan(traced(invalid)).any()
+
+    @pytest.mark.parametrize("mode", ["xyzxyz", "xyzxyz_plus", "xyzwhd"])
+    def test_from_tensor_validation_single_host_transfer(self, mode, device, dtype):
+        # All five validation checks are read in one batched host transfer, so valid and empty inputs trigger zero
+        # per-check scalar reads (`aten::_local_scalar_dense`), matching 2D Boxes._validate_box_values.
+        valid = torch.tensor(
+            [[[1.0, 2.0, 1.0, 5.0, 7.0, 4.0], [0.0, 0.0, 0.0, 3.0, 4.0, 2.0]]], device=device, dtype=dtype
+        )
+        # Warm up so profiler counts reflect steady-state execution.
+        Boxes3D.from_tensor(valid, mode=mode, validate_boxes=True)
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+            Boxes3D.from_tensor(valid, mode=mode, validate_boxes=True)
+        scalar_reads = sum(e.count for e in profile.key_averages() if e.key == "aten::_local_scalar_dense")
+        assert scalar_reads == 0
+
+        empty = torch.empty((0, 6), device=device, dtype=dtype)
+        assert Boxes3D.from_tensor(empty, mode=mode, validate_boxes=True).data.shape == (0, 8, 3)
+
+    def test_from_tensor_validation_error_precedence(self, device, dtype):
+        # Batched validation keeps the exact error order: non-finite > width > height > depth > rounded-to-zero extent.
+        both_non_finite_and_bad_width = torch.tensor(
+            [[0.0, float("nan"), 0.0, -1.0, 2.0, 2.0]], device=device, dtype=dtype
+        )
+        with pytest.raises(ValueError, match="non-finite coordinates"):
+            Boxes3D.from_tensor(both_non_finite_and_bad_width, mode="xyzxyz")
+
+        bad_width_and_height = torch.tensor([[2.0, 3.0, 0.0, 1.0, 1.0, 2.0]], device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="negative widths or 0"):
+            Boxes3D.from_tensor(bad_width_and_height, mode="xyzxyz")
+
+        bad_height_and_depth = torch.tensor([[0.0, 3.0, 4.0, 2.0, 1.0, 1.0]], device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="negative heights or 0"):
+            Boxes3D.from_tensor(bad_height_and_depth, mode="xyzxyz")
+
+        bad_depth = torch.tensor([[0.0, 0.0, 4.0, 2.0, 2.0, 1.0]], device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="negative depths or 0"):
+            Boxes3D.from_tensor(bad_depth, mode="xyzxyz")
+
+        # At 2 / eps, ULP is 2 so x + 1 rounds back to x in every IEEE-754 floating-point dtype.
+        large_origin = 2.0 / torch.finfo(dtype).eps
+        collapsed = torch.tensor([[large_origin, 0.0, 0.0, 1.0, 2.0, 2.0]], device=device, dtype=dtype)
+        with pytest.raises(ValueError, match="rounds to 0"):
+            Boxes3D.from_tensor(collapsed, mode="xyzwhd")
 
     def test_smoke(self, device, dtype):
         def _create_tensor_box():
@@ -3209,9 +3273,9 @@ class TestBbox3D(BaseTester):
         with pytest.raises(ValueError, match="shape"):
             Boxes3D.from_tensor(expected_data, mode="vertices")
 
-    def test_wart_vertices_export_is_exclusive_for_inclusive_bbox3d_consumers_4009(self, device, dtype):
-        # Wart pin for kornia#4009 (its 3D form): 'vertices' is an exclusive export, while
-        # infer_bbox_shape3d reads vertices as inclusive and therefore adds one per axis.
+    def test_convention_vertices_export_is_exclusive_for_inclusive_bbox3d_consumers_4009(self, device, dtype):
+        # Convention pin (kornia#4009 in 3D, by design in kornia#6710): 'vertices' is an exclusive export, while
+        # infer_bbox_shape3d reads pixel-index corners and therefore adds one per axis.
         boxes = Boxes3D.from_tensor(self._asymmetric_xyzxyz(device, dtype), mode="xyzxyz")
         for extent, expected in zip(infer_bbox_shape3d(boxes.to_tensor("vertices")), (6.0, 4.0, 5.0)):
             self.assert_close(extent, torch.tensor([expected], device=device, dtype=dtype), atol=0.0, rtol=0.0)
@@ -3239,9 +3303,9 @@ class TestBbox3D(BaseTester):
         assert build([1.0, 2.0, 3.0, 0.5, 4.0, 5.0], "xyzwhd").data.shape == (1, 8, 3)
         assert build([1.0, 2.0, 3.0, 1.0, 6.0, 8.0], "xyzxyz", validate_boxes=False).data.shape == (1, 8, 3)
 
-    def test_wart_constructor_and_from_tensor_have_different_integer_policies_4012(self, device):
-        # Wart pin for kornia#4012 (its 3D form): the constructor rejects integer coordinates
-        # unless told to cast, while from_tensor silently casts them to the default dtype.
+    def test_convention_constructor_rejects_integers_from_tensor_casts_4012(self, device):
+        # Convention (kornia#4012), 3D form: the constructor rejects integer coordinates unless
+        # raise_if_not_floating_point=False, while from_tensor casts them to the default dtype.
         vertices = torch.tensor([[[1, 2, 3]] * 8], device=device)
         with pytest.raises(ValueError, match="floating point"):
             Boxes3D(vertices)
@@ -3292,6 +3356,13 @@ class TestBbox3D(BaseTester):
             dtype=dtype,
         )
 
+    @pytest.mark.applies_to(devices=("cuda",), reason="Host synchronization is observable on CUDA only.")
+    @pytest.mark.parametrize("num_boxes", [1, 5])
+    def test_to_mask_waits_for_the_device_once(self, num_boxes, device, dtype):
+        low = torch.arange(num_boxes, device=device, dtype=dtype)[:, None].expand(-1, 3)
+        boxes = Boxes3D.from_tensor(torch.cat([low, low + 2], -1), mode="xyzxyz")
+        assert host_synchronizations(boxes.to_mask, 8, 9, 10) == 1
+
     def test_convention_to_mask_takes_depth_height_width_and_matches_the_free_function(self, device, dtype):
         # Convention pin: to_mask(depth, height, width) returns (N, depth, height, width) in the box
         # dtype, equal to bbox_to_mask3d's channel on integer vertices; a box entirely outside the
@@ -3310,9 +3381,16 @@ class TestBbox3D(BaseTester):
         with pytest.raises(RuntimeError, match="differentiable"):
             Boxes3D(cuboid.data.clone().requires_grad_()).to_mask(4, 5, 6)
 
-    def test_wart_to_mask_rounds_the_exclusive_export_half_open_4015(self, device, dtype):
-        # Wart pin for kornia#4015 (3D): the fractional cuboid, read as inclusive corners, exports as xyzxyz
-        # [1.6, 1.6, 1.6, 4.4, 3.4, 3.4], rounds to [2, 2, 2, 4, 3, 3], and fills the half-open
+    def test_convention_mask_half_voxel_ties_4015(self, device, dtype):
+        # The lower x, y and z faces include their voxel centres. The upper faces exclude theirs.
+        bounds = torch.tensor([[0.5, 0.5, 1.5, 1.5, 1.5, 2.5]], device=device, dtype=dtype)
+        expected = bounds.new_zeros(1, 3, 2, 2)
+        expected[0, 1, 0, 0] = 1
+        self.assert_close(Boxes3D.from_tensor(bounds).to_mask(3, 2, 2), expected)
+
+    def test_convention_to_mask_includes_centres_in_half_open_bounds_4015(self, device, dtype):
+        # The fractional cuboid, read as inclusive corners, exports as xyzxyz
+        # [1.6, 1.6, 1.6, 4.4, 3.4, 3.4], has slice bounds [2, 2, 2, 4, 3, 3], and fills the half-open
         # ranges: two voxels, where bbox_to_mask3d truncates and fills twelve (test_bbox.py).
         boxes = self._fractional_cuboid(device, dtype)
         inclusive = torch.cat([boxes.amin(dim=-2), boxes.amax(dim=-2)], dim=-1)

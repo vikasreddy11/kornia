@@ -22,6 +22,7 @@ import math
 import re
 import sys
 import types
+import warnings
 from contextlib import contextmanager
 from functools import cache
 from typing import Any, Callable, Iterator, Optional, Sequence, Union
@@ -38,6 +39,7 @@ Dtype = Union[torch.dtype, None]
 Tensor = torch.Tensor
 
 DYNAMO_UNAVAILABLE_REASON = "torch.compile requires torch>=2.4 on Python>=3.12 and torch>=2.6 on Python>=3.13"
+TORCHSCRIPT_UNAVAILABLE_REASON = "PyTorch 2.16 removed torch.jit.script and torch.jit.trace"
 DYNAMIC_EXPORT_UNAVAILABLE_REASON = (
     f"named torch.export dynamic shapes require torch>=2.2, and {DYNAMO_UNAVAILABLE_REASON}"
 )
@@ -130,12 +132,41 @@ def raises_value_check(
     return pytest.raises(expected_exception, match=match)
 
 
+def host_synchronizations(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> int:
+    """Count the CUDA host synchronizations of one call to ``fn(*args, **kwargs)``, after a warm-up call.
+
+    Counts the warnings of ``torch.cuda.set_sync_debug_mode("warn")``, which misses some synchronizations (see
+    ROADMAP.md, "Fewer host synchronizations"). The previous debug mode is restored even when ``fn`` raises.
+    """
+    fn(*args, **kwargs)
+    torch.cuda.synchronize()
+    previous = torch.cuda.get_sync_debug_mode()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        torch.cuda.set_sync_debug_mode("warn")
+        try:
+            fn(*args, **kwargs)
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+    return sum("called a synchronizing CUDA operation" in str(warning.message) for warning in caught)
+
+
 def skip_unsupported_autocast(device: torch.device, autocast_dtype: str) -> None:
     """Skip a test of a caller's autocast region on a device without one, or that cannot run ``autocast_dtype``."""
     if device.type not in ("cpu", "cuda", "mps"):
         pytest.skip("CPU, CUDA and MPS autocast")
     if device.type == "cuda" and autocast_dtype == "bfloat16" and not torch.cuda.is_bf16_supported():
         pytest.skip("this CUDA device does not support bfloat16")
+
+
+def torchscript_is_available() -> bool:
+    """Whether this PyTorch still has ``torch.jit.script`` and ``torch.jit.trace``, which 2.16 removed."""
+    return hasattr(torch.jit, "script") and hasattr(torch.jit, "trace")
+
+
+# For a test, or a parameter value, that checks nothing without TorchScript. A test that also checks eager behaviour
+# guards only its TorchScript lines with ``torchscript_is_available()``, so the rest keeps running.
+requires_torchscript = pytest.mark.skipif(not torchscript_is_available(), reason=TORCHSCRIPT_UNAVAILABLE_REASON)
 
 
 def dynamo_is_available() -> bool:

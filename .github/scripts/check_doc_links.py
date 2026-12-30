@@ -33,6 +33,13 @@ External links are checked over the network, and only genuine deaths
 as unverified, because a 403 from bot protection says nothing about
 whether the page exists.
 
+Links to numbered issues and pull requests of kornia/kornia are counted
+but not probed. The release notes in CHANGELOG.md link over 1,200 pull
+requests, and probing them one at a time took the weekly job past its time
+limit. Those pages stay up once created (nobody can delete a pull request,
+and only an admin can delete an issue), and a wrong number usually opens
+another issue or pull request, which a probe would not catch either.
+
 Email addresses are reported for human review: whether a mailbox is
 monitored cannot be determined from here, and that is exactly how the
 arraiy address survived for years.
@@ -54,6 +61,16 @@ UA = "Mozilla/5.0 (compatible; kornia-link-check/1.0; +https://www.kornia.org/)"
 INCONCLUSIVE = {202, 401, 403, 405, 429, 503, 999}
 SKIP_DIRS = {".git", "node_modules", ".venv", "target", "__pycache__"}
 
+# A numbered issue or pull request page of this repository; see the module docstring.
+OWN_NUMBERED_PAGE_RE = re.compile(r"https?://github\.com/kornia/kornia/(?:issues|pull)/\d+/?(?:[#?].*)?")
+
+# Colab links return HTTP 200 for their app shell even when the backing GitHub
+# notebook returns 404. Rewrite them to the underlying GitHub blob URL when
+# probing so missing notebooks fail loudly.
+COLAB_GITHUB_RE = re.compile(
+    r"https?://colab\.(?:research|sandbox)\.google\.com/github/([^/\s]+/[^/\s]+/blob/[^/\s]+/[^\s)>\"'`]+)"
+)
+
 # [text](url) and bare <url>
 LINK_RE = re.compile(r"\[[^\]]*\]\(\s*<?([^)\s>]+)>?\s*(?:\"[^\"]*\")?\s*\)")
 AUTOLINK_RE = re.compile(r"<((?:https?://|mailto:)[^>\s]+)>")
@@ -65,7 +82,9 @@ notes: list[str] = []
 NOT_MAILBOXES = re.compile(r"@(?:\d+x)?\.(?:png|jpe?g|svg|gif|webp|ico)$|^git@", re.I)
 
 COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
-FENCE_RE = re.compile(r"^```.*?^```", re.S | re.M)
+BACKTICK_FENCE_RE = re.compile(r"^```.*?^```", re.S | re.M)
+TILDE_FENCE_RE = re.compile(r"^~~~.*?^~~~", re.S | re.M)
+INDENTED_CODE_RE = re.compile(r"(?:^|\n[ \t]*\n)(?:(?: {4}|\t)(?![-*+] |\d+\. )[^\n]*(?:\n|$))+")
 INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 
 
@@ -77,7 +96,9 @@ def strip_noncontent(text: str) -> str:
     does not exist and is not meant to; flagging it would be a false alarm.
     """
     text = COMMENT_RE.sub("", text)
-    text = FENCE_RE.sub("", text)
+    text = BACKTICK_FENCE_RE.sub("", text)
+    text = TILDE_FENCE_RE.sub("", text)
+    text = INDENTED_CODE_RE.sub("\n", text)
     return INLINE_CODE_RE.sub("", text)
 
 
@@ -93,10 +114,55 @@ def markdown_files() -> list[Path]:
     return sorted(out)
 
 
+def colab_files() -> list[Path]:
+    """Collect Sphinx RST and Python source files that may contain Colab notebook links."""
+    out: list[Path] = []
+    for base, pattern in (("docs/source", "*.rst"), ("kornia", "*.py")):
+        root_dir = ROOT / base
+        if not root_dir.exists():
+            continue
+        for p in root_dir.rglob(pattern):
+            if any(part in SKIP_DIRS for part in p.parts):
+                continue
+            out.append(p)
+    return sorted(out)
+
+
+def probe_target(url: str) -> str:
+    """Return the URL to probe; rewrite Colab GitHub links to the underlying GitHub file."""
+    m = COLAB_GITHUB_RE.fullmatch(url)
+    if m:
+        return f"https://github.com/{m.group(1)}"
+    return url
+
+
+def is_stale_tutorials_source(url: str) -> bool:
+    """Return True if url (or its Colab backing target) points to kornia/tutorials/blob/master/source/."""
+    parsed = urlparse(probe_target(url))
+    return parsed.netloc.lower() in {"github.com", "www.github.com"} and parsed.path.startswith(
+        "/kornia/tutorials/blob/master/source/"
+    )
+
+
+def collect_colab_links(external: dict[str, list[str]]) -> None:
+    """Collect Colab notebook links from Sphinx RST and Python docstrings and flag stale source/ paths."""
+    for path in colab_files():
+        rel = path.relative_to(ROOT)
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for match in COLAB_GITHUB_RE.finditer(text):
+            url = match.group(0).rstrip(".,;:")
+            external.setdefault(url, []).append(str(rel))
+
+    for url, locs in sorted(external.items()):
+        if is_stale_tutorials_source(url):
+            where = ", ".join(sorted(set(locs)))
+            errors.append(f"{where}: stale kornia/tutorials 'source/' path (moved to 'nbs/'): {url}")
+
+
 def probe(url: str) -> tuple[str, object]:
     """Fetch a URL and classify it as ok, dead, or unverified."""
     # Only http/https reach this point: callers filter on the parsed scheme.
-    req = urllib.request.Request(url, headers={"User-Agent": UA}, method="GET")  # noqa: S310
+    req = urllib.request.Request(probe_target(url), headers={"User-Agent": UA}, method="GET")  # noqa: S310
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:  # noqa: S310
             return "ok", resp.status
@@ -118,6 +184,8 @@ def main() -> int:  # noqa: C901
     # --offline skips every network probe, so pull requests get a fast,
     # deterministic check. The networked run is scheduled, where a
     # third-party blip costs a red cron job rather than a blocked PR.
+    errors.clear()
+    notes.clear()
     offline = "--offline" in sys.argv
 
     files = markdown_files()
@@ -126,13 +194,18 @@ def main() -> int:  # noqa: C901
         return 0
 
     external: dict[str, list[str]] = {}
+    own_pages: dict[str, list[str]] = {}
     emails: dict[str, list[str]] = {}
 
     for path in files:
         rel = path.relative_to(ROOT)
         text = strip_noncontent(path.read_text(encoding="utf-8"))
 
-        targets = set(LINK_RE.findall(text)) | set(AUTOLINK_RE.findall(text))
+        targets = (
+            set(LINK_RE.findall(text))
+            | set(AUTOLINK_RE.findall(text))
+            | {m.group(0).rstrip(".,;:") for m in COLAB_GITHUB_RE.finditer(text)}
+        )
 
         for target in targets:
             target = target.strip()
@@ -145,7 +218,8 @@ def main() -> int:  # noqa: C901
 
             parsed = urlparse(target)
             if parsed.scheme in {"http", "https"}:
-                external.setdefault(target, []).append(str(rel))
+                links = own_pages if OWN_NUMBERED_PAGE_RE.fullmatch(target) else external
+                links.setdefault(target, []).append(str(rel))
                 continue
             if parsed.scheme:
                 continue  # tel:, data:, etc.
@@ -155,6 +229,8 @@ def main() -> int:  # noqa: C901
             local = (path.parent / parsed.path).resolve()
             if not local.exists():
                 errors.append(f"{rel}: relative link '{target}' does not exist on disk")
+
+    collect_colab_links(external)
 
     # Bare email addresses outside markdown link syntax, e.g. in prose.
     for path in files:
@@ -170,7 +246,9 @@ def main() -> int:  # noqa: C901
 
     mode = "offline" if offline else "networked"
     print(
-        f"{len(files)} markdown file(s), {len(external)} external link(s), {len(emails)} email address(es)  [{mode}]\n"
+        f"{len(files)} markdown file(s), {len(external)} external link(s), "
+        f"{len(own_pages)} kornia/kornia issue and pull request link(s) (not probed), "
+        f"{len(emails)} email address(es)  [{mode}]\n"
     )
 
     for url in () if offline else sorted(external):

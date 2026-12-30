@@ -155,3 +155,144 @@ class TestVisionTransformer(BaseTester):
         assert {m.training for m in VisionTransformer.from_config("vit_ti/16", pretrained=True).modules()} == {False}
         assert {m.training for m in VisionTransformer.from_config("vit_ti/16").modules()} == {True}
         assert {m.training for m in VisionTransformer.from_config("vit_ti/16", pretrained=False).modules()} == {True}
+
+    @pytest.mark.device_agnostic
+    @pytest.mark.parametrize(
+        "kwargs, expected",
+        [
+            ({}, (16, 192, 12, 3)),
+            ({"patch_size": 8}, (8, 192, 12, 3)),
+            ({"embed_dim": 96}, (16, 96, 12, 3)),
+            ({"depth": 2}, (16, 192, 2, 3)),
+            ({"num_heads": 6}, (16, 192, 12, 6)),
+        ],
+        ids=["preset", "patch_size", "embed_dim", "depth", "num_heads"],
+    )
+    def test_from_config_overrides(self, kwargs, expected):
+        # The preset of vit_ti/16 only fills the arguments the caller leaves out.
+        vit = VisionTransformer.from_config("vit_ti/16", image_size=32, **kwargs)
+        patch_size, embed_dim, depth, num_heads = expected
+
+        assert vit.patch_embedding.backbone.kernel_size == (patch_size, patch_size)
+        assert len(vit.encoder.blocks) == depth
+        # The number of heads does not show in any output or parameter shape.
+        assert {m.num_heads for m in vit.modules() if hasattr(m, "num_heads")} == {num_heads}
+        assert vit(torch.rand(1, 3, 32, 32)).shape == (1, (32 // patch_size) ** 2 + 1, embed_dim)
+
+    @pytest.mark.device_agnostic
+    @pytest.mark.parametrize("kwargs", [{"num_heads": 6}, {"depth": 2}], ids=["same-shapes", "other-shapes"])
+    def test_from_config_pretrained_keeps_variant(self, monkeypatch, kwargs):
+        # num_heads changes no parameter shape, so the weights would load into a model that computes something else.
+        preset = VisionTransformer.from_config("vit_ti/16", image_size=32).eval()
+        monkeypatch.setattr("kornia.models.vit.load_state_dict_from_url", lambda *args, **kwargs: preset.state_dict())
+        vit = VisionTransformer.from_config("vit_ti/16", pretrained=True, image_size=32, **kwargs)
+
+        img = torch.rand(1, 3, 32, 32)
+        with torch.no_grad():
+            self.assert_close(vit(img), preset(img))
+
+    @pytest.mark.device_agnostic
+    @pytest.mark.parametrize("grid", [1, 2])
+    def test_backbone_probe_preserves_batchnorm(self, grid):
+        bn = nn.BatchNorm2d(3)
+        bn.running_mean.fill_(2)
+        bn.running_var.fill_(3)
+        frozen = nn.BatchNorm2d(3).eval()
+        backbone = nn.Sequential(nn.AdaptiveAvgPool2d(grid), bn, frozen)
+
+        vit = VisionTransformer(image_size=8, depth=1, num_heads=1, backbone=backbone)
+
+        self.assert_close(bn.running_mean, torch.full((3,), 2.0))
+        self.assert_close(bn.running_var, torch.full((3,), 3.0))
+        assert bn.num_batches_tracked.item() == 0
+        assert backbone.training
+        assert bn.training
+        assert not frozen.training
+        assert vit(torch.ones(2, 3, 8, 8)).shape == (2, grid**2 + 1, 3)
+        assert bn.num_batches_tracked.item() == 1
+        assert frozen.num_batches_tracked.item() == 0
+
+    @pytest.mark.device_agnostic
+    def test_failed_backbone_probe_preserves_batchnorm(self):
+        bn = nn.BatchNorm2d(3)
+        backbone = nn.Sequential(bn, nn.Conv2d(4, 3, 1), nn.Dropout().eval())
+        original_modes = [module.training for module in backbone.modules()]
+
+        with pytest.raises(RuntimeError, match="channels"):
+            VisionTransformer(image_size=8, depth=1, num_heads=1, backbone=backbone)
+
+        assert [module.training for module in backbone.modules()] == original_modes
+        assert bn.num_batches_tracked.item() == 0
+
+    @pytest.mark.device_agnostic
+    def test_backbone_probe_preserves_spectral_norm(self):
+        conv = nn.utils.parametrizations.spectral_norm(nn.Conv2d(3, 4, 1))
+        weight = conv.parametrizations.weight
+        spectral_norm = weight[0]
+        with torch.no_grad():
+            # For this weight, a training-mode probe would move _u to a uniform vector.
+            weight.original.fill_(1)
+            spectral_norm._u.copy_(torch.tensor([1.0, 0.0, 0.0, 0.0]))
+            spectral_norm._v.fill_(3**-0.5)
+        u = spectral_norm._u.clone()
+        v = spectral_norm._v.clone()
+
+        VisionTransformer(image_size=8, depth=1, num_heads=1, backbone=nn.Sequential(conv))
+
+        assert torch.equal(spectral_norm._u, u)
+        assert torch.equal(spectral_norm._v, v)
+        assert conv.training
+        assert spectral_norm.training
+
+    @pytest.mark.applies_to(
+        when=lambda p: not (p["device_name"] == "mps" and p["dtype_name"] == "float64"),
+        reason="MPS does not support float64",
+    )
+    def test_backbone_probe_matches_device_and_dtype(self, device, dtype):
+        backbone = nn.Conv2d(3, 64, 16, 16).to(device=device, dtype=dtype)
+        vit = VisionTransformer(image_size=32, patch_size=16, embed_dim=64, depth=1, num_heads=2, backbone=backbone)
+        vit = vit.to(device=device, dtype=dtype)
+        out = vit(torch.rand(1, 3, 32, 32, device=device, dtype=dtype))
+        assert out.shape == (1, 5, 64)
+
+    @pytest.mark.device_agnostic
+    def test_backbone_probe_meta_and_buffer_only(self):
+        meta_backbone = nn.Conv2d(3, 64, 16, 16, device="meta")
+        vit_meta = VisionTransformer(
+            image_size=32, patch_size=16, embed_dim=64, depth=1, num_heads=2, backbone=meta_backbone
+        )
+        assert vit_meta.patch_embedding.out_channels == 64
+        assert vit_meta.patch_embedding.grid_size == (2, 2)
+
+        class BufferOnlyBackbone(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("scale", torch.ones(1, 4, 1, 1, dtype=torch.float64))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                if x.dtype != self.scale.dtype:
+                    raise TypeError(f"Expected {self.scale.dtype}, got {x.dtype}")
+                return x.mean(dim=(-3, -2, -1), keepdim=True).expand(-1, 4, 2, 2) * self.scale
+
+        vit_buf = VisionTransformer(
+            image_size=32, patch_size=16, embed_dim=4, depth=1, num_heads=2, backbone=BufferOnlyBackbone()
+        )
+        assert vit_buf.patch_embedding.out_channels == 4
+        assert vit_buf.patch_embedding.grid_size == (2, 2)
+
+    @pytest.mark.device_agnostic
+    def test_backbone_probe_mixed_dtype_fallback(self):
+        class MixedDtypeBackbone(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.scale = nn.Parameter(torch.ones(1, dtype=torch.float64))
+                self.conv = nn.Conv2d(3, 8, 16, 16)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.conv(x) * self.scale.to(dtype=x.dtype)
+
+        vit = VisionTransformer(
+            image_size=32, patch_size=16, embed_dim=8, depth=1, num_heads=2, backbone=MixedDtypeBackbone()
+        )
+        assert vit.patch_embedding.out_channels == 8
+        assert vit.patch_embedding.grid_size == (2, 2)

@@ -199,6 +199,76 @@ loading currently supports only the converted Kimi-VL-A3B-Instruct vision encode
 
        model = KimiVLBuilder.from_pretrained_hf().eval()
 
+.. _SmolVLM2:
+
+SmolVLM2
+--------
+
+The `SmolVLM2` model is a compact vision-language model that pairs a SigLIP vision encoder with a SmolLM2 (Llama-architecture) text decoder. Image features are downsampled by a pixel-shuffle connector, projected into the text embedding space, and spliced into the token sequence at ``<image>`` placeholder positions before decoding.
+
+**Key Components:**
+
+- `SmolVLM2Model`: The base model returning decoder hidden states.
+- `SmolVLM2ForConditionalGeneration`: Adds a language-modeling head producing vocabulary logits.
+- `SmolVLM2Connector`: The pixel-shuffle connector mapping vision tokens to text-space embeddings.
+- `SmolVLM2Config` / `SmolVLM2TextConfig`: Configuration following the ``HuggingFaceTB/SmolVLM2-2.2B-Instruct`` checkpoint.
+
+.. autoclass:: kornia.models.smolvlm2.SmolVLM2Config
+   :members:
+   :undoc-members:
+
+.. autoclass:: kornia.models.smolvlm2.SmolVLM2TextConfig
+   :members:
+   :undoc-members:
+
+.. autoclass:: kornia.models.smolvlm2.SmolVLM2Model
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autoclass:: kornia.models.smolvlm2.SmolVLM2ForConditionalGeneration
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+   .. rubric:: Example
+
+   The following example runs an interleaved image/text batch through the model:
+
+   .. code-block:: python
+
+       import torch
+       from kornia.models.siglip2.config import SigLip2VisionConfig
+       from kornia.models.smolvlm2 import SmolVLM2Config, SmolVLM2ForConditionalGeneration, SmolVLM2TextConfig
+
+       # a tiny random config; SmolVLM2Config() builds the full-size model, which needs over 8 GiB
+       config = SmolVLM2Config(
+           vision_config=SigLip2VisionConfig(
+                image_size=32, patch_size=16, hidden_size=32,
+                num_hidden_layers=1, num_attention_heads=2, intermediate_size=64,
+           ),
+           text_config=SmolVLM2TextConfig(
+                vocab_size=100, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+                num_attention_heads=2, num_key_value_heads=1, max_position_embeddings=16, pad_token_id=0,
+           ),
+           scale_factor=2,
+           image_token_id=99,
+       )
+       model = SmolVLM2ForConditionalGeneration(config).eval()
+
+       # a 32x32 image gives a 2x2 patch grid, so 4 / 2**2 = 1 <image> token
+       pixel_values = torch.randn(1, 3, 32, 32)
+       image_block = [config.image_token_id] * 1
+       input_ids = torch.tensor([[1, *image_block, 10, 11, 12]])
+
+       with torch.no_grad():
+           logits = model(input_ids, pixel_values=pixel_values)
+
+.. autoclass:: kornia.models.smolvlm2.SmolVLM2Connector
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 .. _Qwen25VisionTransformer:
 
 Qwen25VisionTransformer

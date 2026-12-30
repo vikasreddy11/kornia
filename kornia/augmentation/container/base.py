@@ -25,7 +25,9 @@ Which class to use:
 """
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from itertools import zip_longest
+from operator import index as _index
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import torch
@@ -40,17 +42,27 @@ from kornia.augmentation.utils.helpers import (
     _detach_recorded_graph_tensors,
     _raise_input_rank_error,
 )
+from kornia.augmentation.utils.random import _GeneratorMixin, _set_generator_on_tree, _with_generator
 from kornia.core.utils import _autocast_disabled, _reconcile_under_autocast, is_exporting
 from kornia.geometry.boxes import Boxes
 from kornia.geometry.keypoints import Keypoints
 
-from .ops import BoxSequentialOps, InputSequentialOps, KeypointSequentialOps, MaskSequentialOps, _validate_extra_args
+from .ops import (
+    BoxSequentialOps,
+    InputSequentialOps,
+    KeypointSequentialOps,
+    MaskSequentialOps,
+    _tps_state_from_extra_args,
+    _TPSFrameState,
+    _validate_extra_args,
+    _with_tps_state,
+)
 from .params import ParamItem
 
 __all__ = ["BasicSequentialBase", "ImageSequentialBase", "SequentialBase"]
 
 
-class BasicSequentialBase(nn.Sequential):
+class BasicSequentialBase(_GeneratorMixin, nn.Sequential):
     r"""Provide child naming and recorded parameters for Kornia sequential containers.
 
     Subclasses construct ``BasicSequentialBase(*modules)`` and use its named children with a list of
@@ -76,6 +88,113 @@ class BasicSequentialBase(nn.Sequential):
             _args.update({f"{mod.__class__.__name__}_{idx}": mod})
         super().__init__(_args)
         self._params: Optional[List[ParamItem]] = None
+
+    @contextmanager
+    def _child_registration(
+        self, name: str, parent: Optional[nn.Module] = None, generator: Optional[torch.Generator] = None
+    ) -> Iterator[None]:
+        """Bind the registered subtree or restore the previous registration on rejection."""
+        if parent is None:
+            parent, generator = self, self._generator
+        if generator is None:
+            yield
+            return
+
+        # Module.__setattr__ may replace an ordinary attribute, buffer or parameter with a child.
+        registries = (parent.__dict__, parent._parameters, parent._buffers, parent._modules)
+        previous = [(registry, name in registry, registry.get(name)) for registry in registries]
+        non_persistent = name in parent._non_persistent_buffers_set
+        try:
+            yield
+            # Registration hooks may replace the proposed child. Bind the one actually registered.
+            child = parent._modules.get(name)
+            if isinstance(child, _GeneratorMixin):
+                streams = [(m, m._generator) for m in child.modules() if isinstance(m, _GeneratorMixin)]
+                try:
+                    child.set_generator(generator)
+                except Exception:
+                    # Preserve the public override contract for custom augmentation subclasses.
+                    for module, old_generator in streams:
+                        module._generator = old_generator
+                    raise
+            elif child is not None:
+                _set_generator_on_tree(child, generator)
+        except Exception:
+            for registry, existed, old in previous:
+                if existed:
+                    registry[name] = old
+                else:
+                    registry.pop(name, None)
+            if non_persistent:
+                parent._non_persistent_buffers_set.add(name)
+            else:
+                parent._non_persistent_buffers_set.discard(name)
+            raise
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # PyTorch uses setattr for fresh names, indexed replacement and set_submodule.
+        # Non-module assignments (including per-call state) keep the ordinary fast path.
+        if (
+            (isinstance(value, nn.Module) or value is None)
+            and self._generator is not None
+            and "_modules" in self.__dict__
+            and (isinstance(value, nn.Module) or name in self._modules)
+        ):
+            with self._child_registration(name):
+                super().__setattr__(name, value)
+        else:
+            super().__setattr__(name, value)
+
+    def add_module(self, name: str, module: Optional[nn.Module]) -> None:
+        """Register a child and inherit the container's persistent generator when one is set."""
+        with self._child_registration(name):
+            super().add_module(name, module)
+
+    def set_submodule(self, target: str, module: nn.Module, *args: Any, **kwargs: Any) -> None:
+        """Register along a dotted path, including ordinary PyTorch wrappers, with the nearest bound stream."""
+        # Keep PyTorch's own argument/name validation and version-dependent strict option.
+        if not isinstance(target, str) or "." not in target or not isinstance(module, nn.Module):
+            super().set_submodule(target, module, *args, **kwargs)
+            return
+        parent_path, _, name = target.rpartition(".")
+        parent = self.get_submodule(parent_path)
+        # A Kornia sequential parent already binds the actual registered child in its setattr hook.
+        if isinstance(parent, BasicSequentialBase):
+            super().set_submodule(target, module, *args, **kwargs)
+            return
+        # Select the nearest generator-owning ancestor, even if explicitly set to None.
+        # Do not reset other children that may have their own persistent streams.
+        generator = self._generator
+        parts = parent_path.split(".")
+        for i in range(1, len(parts) + 1):
+            ancestor = self.get_submodule(".".join(parts[:i]))
+            if isinstance(ancestor, _GeneratorMixin):
+                generator = ancestor._generator
+        with self._child_registration(name, parent, generator):
+            super().set_submodule(target, module, *args, **kwargs)
+
+    def insert(self, index: int, module: nn.Module) -> "BasicSequentialBase":
+        """Insert a module by position, retaining the other children and their registered names."""
+        if not isinstance(module, nn.Module):
+            raise AssertionError(f"module should be of type: {nn.Module}")
+        index = _index(index)
+        n = len(self)
+        if not -n <= index <= n:
+            raise IndexError(f"Index out of range: {index}")
+        if index < 0:
+            index += n
+        # nn.Sequential.insert manipulates _modules directly and assumes numeric keys.
+        # Kornia names its children, so register once through add_module then change only order.
+        suffix = n
+        while hasattr(self, str(suffix)):
+            suffix += 1
+        name = str(suffix)
+        self.add_module(name, module)
+        entries = list(self._modules.items())
+        entries.insert(index, entries.pop())
+        self._modules.clear()
+        self._modules.update(entries)
+        return self
 
     def __getstate__(self) -> Dict[str, Any]:
         # With a learnable range, ``_params`` and the matrix state recorded by the last call are part of its graph;
@@ -127,11 +246,15 @@ class BasicSequentialBase(nn.Sequential):
         self._params = None
 
     # TODO: Implement this for all submodules.
-    def forward_parameters(self, batch_shape: torch.Size) -> List[ParamItem]:
+    @_with_generator
+    def forward_parameters(
+        self, batch_shape: torch.Size, *, generator: torch.Generator | None = None
+    ) -> List[ParamItem]:
         """Generate parameters for a forward pass.
 
         Args:
             batch_shape: Input batch shape.
+            generator: Optional call-local stream; otherwise use the configured or global stream.
 
         Returns:
             Per-module parameters in execution order.
@@ -147,7 +270,8 @@ class BasicSequentialBase(nn.Sequential):
         Yields:
             ``(name, module)`` pairs matching ``indices`` order.
         """
-        modules = list(self.named_children())
+        # Execution follows positions, as nn.Sequential does. named_children() drops repeated instances.
+        modules = list(self._modules.items())
         for idx in indices:
             yield modules[idx]
 
@@ -160,10 +284,10 @@ class BasicSequentialBase(nn.Sequential):
         Yields:
             ``(name, module)`` pairs matching ``params`` order.
         """
-        modules = list(self.named_children())
+        modules = list(self._modules.items())
         # TODO: Wrong params passed here when nested ImageSequential
         for param in params:
-            yield modules[list(dict(self.named_children()).keys()).index(param.name)]
+            yield modules[list(self._modules).index(param.name)]
 
     def get_params_by_module(self, named_modules: Iterator[Tuple[str, nn.Module]]) -> Iterator[ParamItem]:
         """Create placeholder params for a module iterator.
@@ -309,11 +433,15 @@ class ImageSequentialBase(SequentialBase):
         """
         raise NotImplementedError
 
-    def forward_parameters(self, batch_shape: torch.Size) -> List[ParamItem]:
+    @_with_generator
+    def forward_parameters(
+        self, batch_shape: torch.Size, *, generator: torch.Generator | None = None
+    ) -> List[ParamItem]:
         """Generate parameters for child modules.
 
         Args:
             batch_shape: Input batch shape.
+            generator: Optional call-local stream; otherwise use the configured or global stream.
 
         Returns:
             Per-module parameter list.
@@ -338,18 +466,29 @@ class ImageSequentialBase(SequentialBase):
             Transformed tensor.
         """
         extra_args = _validate_extra_args(self, extra_args, params)
+        tps_state = _tps_state_from_extra_args(extra_args)
+        publish_tps = False
+        if tps_state is None and any(isinstance(child, K.RandomThinPlateSpline) for child in self.modules()):
+            tps_state = _TPSFrameState()
+            extra_args = _with_tps_state(extra_args, tps_state)
+            publish_tps = True
         if not is_exporting():
-            self._sequence_matrices: List[Optional[torch.Tensor]] = []
+            self._sequence_matrices: List[_MatrixPair] = []
         for param in params:
             module = self.get_submodule(param.name)
             input = InputSequentialOps.transform(input, module=module, param=param, extra_args=extra_args)
             if not is_exporting():
-                if isinstance(module, K.AugmentationSequential):
+                if isinstance(module, TransformMatrixMinIn):
                     # A repeated child can replace or mutate its matrix on the next invocation.
-                    matrix = module.transform_matrix
-                    self._sequence_matrices.append(None if matrix is None else matrix.clone())
+                    matrix, replay_matrix = module.transform_matrix, module._replay_matrix()
+                    snapshot = None if matrix is None else matrix.clone()
+                    if replay_matrix is not None:
+                        replay_matrix = snapshot if replay_matrix is matrix else replay_matrix.clone()
+                    self._sequence_matrices.append((snapshot, replay_matrix))
                 elif type(module) is K.ImageSequential:
                     self._sequence_matrices.extend(module._sequence_matrices)
+        if publish_tps:
+            tps_state.publish()
         return input
 
     def inverse_inputs(
@@ -501,8 +640,14 @@ class ImageSequentialBase(SequentialBase):
 
         return self.inverse_inputs(input, params, extra_args=extra_args)
 
+    @_with_generator
     def forward(
-        self, input: torch.Tensor, params: Optional[List[ParamItem]] = None, extra_args: Optional[Dict[str, Any]] = None
+        self,
+        input: torch.Tensor,
+        params: Optional[List[ParamItem]] = None,
+        extra_args: Optional[Dict[str, Any]] = None,
+        *,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """Run the sequential augmentation pipeline.
 
@@ -511,6 +656,7 @@ class ImageSequentialBase(SequentialBase):
             params: Optional precomputed parameters. If omitted, parameters are
                 sampled from ``input``.
             extra_args: Optional per-input-type overrides.
+            generator: Optional call-local stream; otherwise use the configured or global stream.
 
         Returns:
             Augmented tensor.
@@ -565,6 +711,10 @@ def _materialize_matrix(matrix: Any) -> Optional[torch.Tensor]:
     return matrix.materialize() if isinstance(matrix, _DeferredMatrix) else matrix
 
 
+# The matrix of a child in an image call, and the one a replay of that call with no image reports for it.
+_MatrixPair = Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]
+
+
 class TransformMatrixMinIn:
     """Enables computation matrix computation."""
 
@@ -591,10 +741,18 @@ class TransformMatrixMinIn:
         # So that it was None in the beginning. We hereby use lazy computation here.
         if self._transform_matrix is None and len(self._transform_matrices) != 0:
             matrices = [_materialize_matrix(mat) for mat in self._transform_matrices]
+            if any(mat is None for mat in matrices):
+                # A step without a matrix, such as an elastic warp in a policy, leaves the chain undefined. Chaining
+                # ``None`` raised instead, and a container reads a policy's matrix on every image call.
+                return None
             self._transform_matrix = matrices[0]
             for mat in matrices[1:]:
                 self._update_transform_matrix(mat)
         return self._transform_matrix
+
+    def _replay_matrix(self) -> Optional[torch.Tensor]:
+        """Get what a replay with no image reports for the last image call: nothing for an auto-augment policy."""
+        return None
 
     def _update_transform_matrix_for_valid_op(self, module: nn.Module) -> None:
         raise NotImplementedError(module)

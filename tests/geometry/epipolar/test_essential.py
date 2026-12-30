@@ -24,7 +24,7 @@ from kornia.core.exceptions import BaseError
 from kornia.geometry.conversions import convert_points_to_homogeneous
 from kornia.geometry.epipolar.essential import _refine_essential_lm
 
-from testing.base import BaseTester, skip_unsupported_autocast
+from testing.base import BaseTester, requires_torchscript, skip_unsupported_autocast
 from testing.geometry.create import generate_two_view_random_scene
 from testing.two_view import (
     ONE_ROUNDING_EPS,
@@ -262,6 +262,25 @@ class TestFindEssential(BaseTester):
         assert points1.grad.device == points1.device
         assert torch.isfinite(points1.grad).all()
         assert bool((points1.grad != 0).any())
+
+    @pytest.mark.parametrize("num_points", [5, 7])
+    def test_under_default_device(self, num_points, device, dtype):
+        # _nister_candidates solves its degree-10 companion matrix on the CPU in float64; a meta default
+        # exposes host companion construction on every runner without accelerator hardware.
+        scene = calibrated_two_view_scene(num_points, 0.0, 8)
+        points1 = scene["x1"][None].to(device, dtype).requires_grad_()
+        points2 = scene["x2"][None].to(device, dtype)
+        expected = epi.find_essential(points1, points2)
+        expected_grad = torch.autograd.grad(expected.nan_to_num().sum(), points1)[0]
+        with torch.device("meta"):
+            actual = epi.find_essential(points1, points2)
+            grad = torch.autograd.grad(actual.nan_to_num().sum(), points1)[0]
+
+        assert actual.device == points1.device
+        assert actual.dtype == points1.dtype
+        assert torch.equal(torch.isnan(actual), torch.isnan(expected))
+        self.assert_close(actual.nan_to_num(7.0), expected.nan_to_num(7.0), rtol=0, atol=0)
+        self.assert_close(grad, expected_grad, rtol=0, atol=0)
 
     def test_repeated_calls_are_bitwise_equal(self, device, dtype):
         # No atomic accumulation: CUDA's scatter_add_ summed the determinant polynomial in a varying order.
@@ -811,6 +830,27 @@ class TestDecomposeEssentialMatrixNoSVD(BaseTester):
         assert R1.shape == batch_shape
         assert R2.shape == batch_shape
         assert t.shape == batch_shape[:-1] + (1,)
+
+    def test_noncontiguous_leading_dims(self, device, dtype):
+        # Exact E = [t]_x for identity rotation, with baselines along x, y, z and twice x.
+        generators = torch.tensor(
+            [
+                [[0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+                [[0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [-1.0, 0.0, 0.0]],
+                [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        ex, ey, ez = generators.unbind()
+        E_mat = torch.stack((ex, ey, ez, 2 * ex)).reshape(2, 2, 3, 3).transpose(0, 1)
+
+        R1, R2, t = epi.decompose_essential_matrix_no_svd(E_mat)
+        # Transposing the batch axes orders the unit baselines x, z, y, x. The rotations are I and
+        # a half turn around the baseline, so their sum is twice the projection onto the baseline.
+        expected_axes = generators.new_tensor([[1, 0, 0], [0, 0, 1], [0, 1, 0], [1, 0, 0]])
+        self.assert_close(t.abs(), expected_axes.unsqueeze(-1))
+        self.assert_close(R1 + R2, 2 * torch.diag_embed(expected_axes))
 
     def test_gradcheck(self, device):
         """Check both rotation candidates and the translation against finite differences."""
@@ -1609,6 +1649,7 @@ class TestEssentialDecompositionAutocast(BaseTester):
             assert out.dtype == ref.dtype
             self.assert_close(out, ref, atol=0, rtol=0)
 
+    @requires_torchscript
     @pytest.mark.parametrize(
         "fn",
         [

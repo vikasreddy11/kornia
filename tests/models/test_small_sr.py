@@ -24,10 +24,40 @@ from kornia.models.small_sr import SmallSRNet, SmallSRNetWrapper
 from kornia.models.small_sr import url as small_sr_url
 
 from testing.base import BaseTester
+from testing.default_device import default_device
 
 
 class TestSmallSRNet(BaseTester):
     """Test suite for SmallSRNet - the core super-resolution model."""
+
+    def test_orthogonal_init(self, device, dtype):
+        init_device = device
+        if device.type == "mps":
+            # Exercise the documented CPU construction path only on builds without native MPS QR.
+            try:
+                torch.linalg.qr(torch.eye(2, device=device, dtype=torch.float32))
+            except NotImplementedError:
+                init_device = torch.device("cpu")
+
+        # At 8x, conv4 has 64 outputs like conv1 and conv2, but no ReLU follows it.
+        previous_dtype = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(dtype)
+            with default_device(init_device):
+                model = SmallSRNet(upscale_factor=8, pretrained=False)
+            assert model.conv1.weight.device == init_device
+            model.to(device)
+        finally:
+            torch.set_default_dtype(previous_dtype)
+
+        # Orthogonal initialization gives gain**2 times the identity on the narrower side.
+        for layer, gain_sq in ((model.conv1, 2), (model.conv2, 2), (model.conv3, 2), (model.conv4, 1)):
+            weight = layer.weight.detach().flatten(1)
+            assert weight.device == device
+            assert weight.dtype == dtype
+            if weight.size(0) > weight.size(1):
+                weight = weight.T
+            self.assert_close(weight @ weight.T, gain_sq * torch.eye(weight.size(0), dtype=dtype, device=weight.device))
 
     def test_smoke_upscale_factor_one(self, device, dtype):
         """Test that upscale_factor=1 works correctly (PixelShuffle acts as identity)."""
@@ -182,6 +212,18 @@ class TestSmallSRNetWeights:
         # A local checkpoint is unpickled with weights_only=True, as the hub path does.
         assert loads == [True]
 
+    def test_local_safetensors(self, monkeypatch, tmp_path):
+        from kornia.models import small_sr
+
+        source = SmallSRNet(upscale_factor=3, pretrained=False)
+        path = tmp_path / "weights.safetensors"
+        path.touch()
+        monkeypatch.setattr(small_sr, "load_safetensors", lambda file: source.state_dict() if file == str(path) else {})
+        model = SmallSRNet(upscale_factor=3, pretrained=False).train()
+        model.load_from_file(str(path))
+        assert all(torch.equal(v, source.state_dict()[k]) for k, v in model.state_dict().items())
+        assert not model.training
+
     def test_a_url_goes_through_the_hub_cache(self, monkeypatch, tmp_path):
         from kornia.models import small_sr
 
@@ -198,7 +240,8 @@ class TestSmallSRNetWeights:
         monkeypatch.setattr(small_sr, "load_state_dict_from_url", _load)
         model = SmallSRNet(upscale_factor=3, pretrained=True)
         # The torch hub cache: no ``model_dir`` overrides it.
-        assert calls == [(small_sr.url, None, None)]
+        model.load_from_file(small_sr.url)
+        assert calls == [(small_sr.urls, None, None), (small_sr.url, None, None)]
         assert all(torch.equal(v, source.state_dict()[k]) for k, v in model.state_dict().items())
         # Not cached under the working directory, where each new one downloaded the weights again.
         assert not any(tmp_path.iterdir())

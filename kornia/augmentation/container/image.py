@@ -25,6 +25,7 @@ from torch import nn
 import kornia.augmentation as K
 from kornia.augmentation.base import _AugmentationBase, _BasicAugmentationBase
 from kornia.augmentation.utils import override_parameters
+from kornia.augmentation.utils.random import _generator_kwargs, _with_generator
 from kornia.core import ImageModule
 from kornia.core.mixin.image_module import ImageModuleMixIn
 from kornia.core.ops import eye_like
@@ -75,7 +76,9 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
     See the Convention block on :class:`~kornia.augmentation.AugmentationBase2D`.
 
     Args:
-        *args : a list of kornia augmentation and image operation modules.
+        *args : a list of kornia augmentation and image operation modules. An instance passed more than once runs
+            at each position. Multiple mix-augmentation positions, including a repeated mix instance, require
+            ``random_apply``: at most one mix position is selected per forward call.
         same_on_batch: apply the same transformation across the batch.
             If None, it will not overwrite the function-wise settings.
         keepdim: whether to keep the output shape the same as input (True) or broadcast it
@@ -112,7 +115,8 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
           through :class:`~kornia.augmentation.container.AugmentationSequential` instead. It also carries no
           ``.transform_matrix`` attribute: the chained matrix is reachable through
           ``get_transformation_matrix``, which needs the recorded ``params=`` handed back to it. To use params
-          from an older call, pass ``recompute=True``.
+          from an older call or when the same module instance occurs more than once in the selected sequence,
+          pass ``recompute=True`` to reconstruct each occurrence's matrix from its recorded parameters.
         - any ``nn.Module`` may sit in the chain next to the augmentations -- the modules of
           ``kornia.filters``, ``kornia.color`` and ``kornia.enhance`` among them. ``random_apply``
           samples ordinary members and mix augmentations through separate paths; a mix member's insertion
@@ -272,13 +276,22 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
 
         """
         if isinstance(self.random_apply, tuple):
-            num_samples = int(torch.randint(*self.random_apply, (1,)).item())
+            num_samples = int(
+                torch.randint(
+                    *self.random_apply,
+                    (1,),
+                    device=self._generator.device if self._generator is not None else None,
+                    **_generator_kwargs(self._generator),
+                ).item()
+            )
         else:
             raise TypeError(f"random apply should be a tuple. Got {type(self.random_apply)}")
 
         multinomial_weights = self.random_apply_weights.clone()
+        if self._generator is not None:
+            multinomial_weights = multinomial_weights.to(self._generator.device)
         # Mix augmentation can only be applied once per forward
-        mix_indices = self.get_mix_augmentation_indices(self.named_children())
+        mix_indices = self.get_mix_augmentation_indices(iter(self._modules.items()))
 
         multinomial_weights[mix_indices] = 0
 
@@ -304,7 +317,9 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
         else:
             count = num_samples
             drawn = num_samples if replacement else min(num_samples, num_nonzero)
-            indices = torch.multinomial(multinomial_weights, drawn, replacement=replacement)
+            indices = torch.multinomial(
+                multinomial_weights, drawn, replacement=replacement, **_generator_kwargs(self._generator)
+            )
 
         mix_added = False
         # Make the selection fair. A mix member takes one of the drawn places, so a drawn count of 0 adds none.
@@ -312,20 +327,33 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
             with_mix
             and num_samples > 0
             and len(mix_indices) != 0
-            and (torch.rand(1) < ((len(mix_indices) + count) / len(self))).item()
+            and (
+                torch.rand(
+                    1,
+                    device=self._generator.device if self._generator is not None else None,
+                    **_generator_kwargs(self._generator),
+                )
+                < ((len(mix_indices) + count) / len(self))
+            ).item()
         ):
             # Draw among the mix members only: an ordinary member with weight 0 is also 0 in
             # ``multinomial_weights`` and must not be inserted in their place.
             mix_mask = torch.zeros_like(multinomial_weights, dtype=torch.float32)
             mix_mask[mix_indices] = 1.0
-            mix_idx = torch.multinomial(mix_mask, 1)
+            mix_idx = torch.multinomial(mix_mask, 1, **_generator_kwargs(self._generator))
             if len(indices) == 0:
                 indices = mix_idx
             elif len(indices) < count:
                 indices = torch.cat([indices, mix_idx])
             else:
                 indices[-1] = mix_idx
-            indices = indices[torch.randperm(len(indices))]
+            indices = indices[
+                torch.randperm(
+                    len(indices),
+                    device=self._generator.device if self._generator is not None else None,
+                    **_generator_kwargs(self._generator),
+                )
+            ]
             mix_added = True
 
         return self.get_children_by_indices(indices), mix_added
@@ -369,31 +397,35 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
             Iterator of ``(name, module)`` pairs.
 
         Raises:
-            ValueError: More than one mix augmentation is present while
-                ``random_apply`` is disabled.
+            ValueError: More than one mix-augmentation position is present while ``random_apply`` is disabled,
+                including when those positions share the same instance.
         """
         if params is None:
             # Mix augmentation can only be applied once per forward
-            mix_indices = self.get_mix_augmentation_indices(self.named_children())
+            mix_indices = self.get_mix_augmentation_indices(iter(self._modules.items()))
 
             if self.random_apply:
                 return self.get_random_forward_sequence()[0]
 
             if len(mix_indices) > 1:
                 raise ValueError(
-                    "Multiple mix augmentation is prohibited without enabling random_apply."
-                    f"Detected {len(mix_indices)} mix augmentations."
+                    "Multiple mix augmentation positions are prohibited without enabling random_apply. "
+                    f"Detected {len(mix_indices)} mix positions, including any repeated instances."
                 )
 
-            return self.named_children()
+            return iter(self._modules.items())
 
         return self.get_children_by_params(params)
 
-    def forward_parameters(self, batch_shape: torch.Size) -> List[ParamItem]:
+    @_with_generator
+    def forward_parameters(
+        self, batch_shape: torch.Size, *, generator: torch.Generator | None = None
+    ) -> List[ParamItem]:
         """Generate parameters for all modules in the chosen sequence.
 
         Args:
             batch_shape: Input batch shape.
+            generator: Optional call-local stream; otherwise use the configured or global stream.
 
         Returns:
             Parameter list aligned with the execution order.
@@ -428,8 +460,9 @@ class ImageSequential(ImageSequentialBase, ImageModuleForSequentialMixIn):
         Args:
             input: the input torch.Tensor.
             params: params for the sequence.
-            recompute: if to recompute the transformation matrix according to the params.
-                default: False.
+            recompute: whether to reconstruct each occurrence's matrix from its recorded parameters. Set to True
+                for parameters from an older call or when the same module instance occurs more than once in the
+                selected sequence. The default False uses each module's latest cached matrix.
             extra_args: Optional dictionary of extra arguments with specific options for different input types.
 
         Returns:
@@ -603,7 +636,7 @@ def _get_new_batch_shape(param: ParamItem, batch_shape: torch.Size, module: Opti
         if data and isinstance(data[0], PatchParamItem):
             # Patch children transform patches in place; their output_size does not change the image size.
             return batch_shape
-        children = dict(module.named_children()) if module is not None else {}
+        children = module._modules if module is not None else {}
         for p in data:
             batch_shape = _get_new_batch_shape(p, batch_shape, children.get(p.name))
         return batch_shape
@@ -633,7 +666,7 @@ def _get_new_batch_shape(param: ParamItem, batch_shape: torch.Size, module: Opti
         if size is None:
             return batch_shape
         if isinstance(module, K.Resize) and isinstance(size, int):
-            size = _side_to_image_size(size, batch_shape[-1] / batch_shape[-2], module.flags["side"])
+            size = _side_to_image_size(size, batch_shape[-2], batch_shape[-1], module.flags["side"])
         new_batch_shape = list(batch_shape)
         new_batch_shape[-len(size) :] = [operator.index(dim) for dim in size]
         return torch.Size(new_batch_shape)
@@ -641,16 +674,27 @@ def _get_new_batch_shape(param: ParamItem, batch_shape: torch.Size, module: Opti
     # Carefully avoid evaluating expression multiple times; batch_prob is often a 1-element torch.Tensor
     if "output_size" in data:
         size = getattr(module, "flags", {}).get("size") if module is not None else None
-        # Fixed, always-applied 3D crops also use this static path in eager/compile:
-        # reading their gate and output-size tensors would add needless device synchronization.
-        static_crop3d = (
-            isinstance(module, (K.CenterCrop3D, K.RandomCrop3D))
+        # Fixed, always-applied crops and resizes also use this static path in eager/compile: reading their gate and
+        # output-size tensors would synchronize with the device, and recent torch versions cannot compile those reads
+        # with ``fullgraph=True``.
+        # A subclass of a 2D one may sample its own size, so it keeps reading the sampled size.
+        resizes = (K.Resize, K.LongestMaxSize, K.SmallestMaxSize)
+        static_size = (
+            (
+                type(module) in (K.CenterCrop, K.RandomCrop, K.RandomResizedCrop, *resizes)
+                or isinstance(module, (K.CenterCrop3D, K.RandomCrop3D))
+            )
             and module.p == 1.0
             and module.p_batch == 1.0
-            and size is not None
-            and all(isinstance(dim, int) for dim in size)
+            # ``CenterCrop`` draws its window from the attribute, which can be reassigned.
+            and getattr(module, "size", size) == size
+            and (
+                type(module) in resizes
+                if isinstance(size, int)
+                else size is not None and all(isinstance(dim, int) for dim in size)
+            )
         )
-        if is_exporting() or static_crop3d:
+        if is_exporting() or static_size:
             # The sampled ``output_size`` is an unbacked tensor under export (no python int for
             # ``torch.Size``). Use the module's static ``flags["size"]`` — known at construction —
             # so the tracked shape stays correct for a *subsequent* shape-dependent child (e.g. a
@@ -661,9 +705,12 @@ def _get_new_batch_shape(param: ParamItem, batch_shape: torch.Size, module: Opti
             if size is None or (isinstance(module, (K.CenterCrop3D, K.RandomCrop3D)) and module.p_batch == 0.0):
                 return batch_shape
             if isinstance(module, K.Resize) and isinstance(size, int):
-                size = _side_to_image_size(size, batch_shape[-1] / batch_shape[-2], module.flags["side"])
+                size = _side_to_image_size(size, batch_shape[-2], batch_shape[-1], module.flags["side"])
             new_batch_shape = list(batch_shape)
-            new_batch_shape[-data["output_size"].shape[-1] :] = [operator.index(dim) for dim in size]
+            # ``operator.index`` would pin a symbolic size from a dynamic-shape export to its example value.
+            new_batch_shape[-data["output_size"].shape[-1] :] = [
+                dim if isinstance(dim, torch.SymInt) else operator.index(dim) for dim in size
+            ]
             return torch.Size(new_batch_shape)
         # Inline check for common PyTorch float torch.Tensor case
         batch_prob = data.get("batch_prob", None)

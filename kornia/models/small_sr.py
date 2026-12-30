@@ -21,9 +21,15 @@ import torch
 from torch import nn
 
 from kornia.color.ycbcr import RgbToYcbcr, YcbcrToRgb
-from kornia.core.download import load_state_dict_from_url
+from kornia.core.download import _checkpoint_urls, load_state_dict_from_url
+from kornia.core.safetensors import load_safetensors
 
-url = "https://s3.amazonaws.com/pytorch/test_data/export/superres_epoch100-44c6958e.pth"
+urls = _checkpoint_urls(
+    "small_sr",
+    "superres_epoch100-44c6958e.pth",
+    "https://s3.amazonaws.com/pytorch/test_data/export/superres_epoch100-44c6958e.pth",
+)
+url = urls[0]
 
 
 class SmallSRNet(nn.Module):
@@ -33,6 +39,11 @@ class SmallSRNet(nn.Module):
     "Real-Time Single Image and Video Super-Resolution Using an Efficient Sub-Pixel Convolutional Neural Network"
     - Shi et al for increasing the resolution of an image by an upscale factor.
     Taken from https://pytorch.org/tutorials/advanced/super_resolution_with_onnxruntime.html.
+
+    With ``pretrained=False``, convolution weights are initialized orthogonally with ReLU gain for the
+    first three layers and unit gain for the output layer. On PyTorch builds without MPS QR support
+    (including 2.5.1 and 2.9.1), construct the untrained model on CPU and then move it to MPS with
+    ``SmallSRNet(3, pretrained=False).to("mps")``.
 
     The pretrained weights are that tutorial's, trained for ``upscale_factor=3``; with ``pretrained=True`` any other
     factor raises a size-mismatch :class:`RuntimeError`. Through :class:`~kornia.contrib.SmallSRBuilder` every input
@@ -50,10 +61,19 @@ class SmallSRNet(nn.Module):
         self.pixel_shuffle = nn.PixelShuffle(upscale_factor)
 
         if pretrained:
-            self.load_from_file(url)
+            self.load_state_dict(load_state_dict_from_url(urls, map_location=torch.device("cpu")))
+            self.eval()
         else:
             with torch.no_grad():
-                weight_init(self)
+                for layer in (self.conv1, self.conv2, self.conv3, self.conv4):
+                    # Only the first three convolutions feed a ReLU, even when conv4 has 64 outputs (8x).
+                    gain = 1.0 if layer is self.conv4 else nn.init.calculate_gain("relu")
+                    # The QR decomposition in orthogonal_ requires at least float32.
+                    weight = layer.weight
+                    if weight.dtype in (torch.float16, torch.bfloat16):
+                        weight.copy_(nn.init.orthogonal_(weight.float(), gain))
+                    else:
+                        nn.init.orthogonal_(weight, gain)
 
     def load_from_file(self, path_file: str) -> None:
         """Load pretrained super-resolution weights and switch the module to evaluation mode.
@@ -61,7 +81,8 @@ class SmallSRNet(nn.Module):
         Args:
             path_file: path of a local checkpoint file, or a URL accepted by
                 :func:`kornia.core.download.load_state_dict_from_url`. A string naming an existing file (a leading
-                ``~`` is expanded) is read with :func:`torch.load` and ``weights_only=True``; a URL (a string with
+                ``~`` is expanded) is read with :func:`~kornia.core.load_safetensors` for ``.safetensors`` or
+                :func:`torch.load` with ``weights_only=True`` otherwise. A URL (a string with
                 ``://``) goes through the torch hub cache. The state dictionary is loaded strictly.
 
         Raises:
@@ -69,8 +90,11 @@ class SmallSRNet(nn.Module):
         """
         local = os.path.expanduser(path_file)
         if os.path.isfile(local):
-            with open(local, "rb") as f:
-                pretrained_dict = torch.load(f, map_location=torch.device("cpu"), weights_only=True)
+            if local.endswith(".safetensors"):
+                pretrained_dict = load_safetensors(local)
+            else:
+                with open(local, "rb") as f:
+                    pretrained_dict = torch.load(f, map_location=torch.device("cpu"), weights_only=True)
         elif "://" not in str(path_file):
             # Not a URL either: name the missing file instead of load_state_dict_from_url's "not a URL" error.
             raise FileNotFoundError(f"No checkpoint file at {local!r}.")
@@ -96,17 +120,6 @@ class SmallSRNet(nn.Module):
         x = self.relu(self.conv2(x))
         x = self.relu(self.conv3(x))
         return self.pixel_shuffle(self.conv4(x))
-
-
-def weight_init(module: nn.Module) -> None:
-    """Initialize model weights for Conv2d layers."""
-    if isinstance(module, nn.Conv2d):
-        # Use orthogonal initialization with gain for all conv layers
-        # conv4 (the last layer before pixel shuffle) uses default gain
-        if module.out_channels in {64, 32}:  # conv1, conv2, conv3
-            torch.nn.init.orthogonal_(module.weight, torch.nn.init.calculate_gain("relu"))
-        else:  # conv4 (upscale_factor**2 channels)
-            torch.nn.init.orthogonal_(module.weight)
 
 
 class SmallSRNetWrapper(nn.Module):

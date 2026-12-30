@@ -280,6 +280,22 @@ class TestMotionBlur(BaseTester):
 
         self.assert_close(op(data), op_optimized(data))
 
+    @pytest.mark.parametrize("mode", ["nearest", "bilinear"])
+    def test_under_default_device(self, mode, device, dtype):
+        # Python-number parameters and the nearest-neighbour source grid are built on the CPU, not on PyTorch's
+        # ambient default device; a meta default exposes both without accelerator hardware.
+        border_type = "reflect" if supports_reflect_padding(device, dtype) else "constant"
+        image = torch.rand(2, 3, 9, 11, device=device, dtype=dtype, requires_grad=True)
+        expected = motion_blur(image, 5, 35.0, 0.5, border_type=border_type, mode=mode)
+        expected_grad = torch.autograd.grad(expected.sum(), image)[0]
+        with torch.device("meta"):
+            actual = motion_blur(image, 5, 35.0, 0.5, border_type=border_type, mode=mode)
+            grad = torch.autograd.grad(actual.sum(), image)[0]
+
+        assert actual.device == image.device
+        self.assert_close(actual, expected)
+        self.assert_close(grad, expected_grad)
+
 
 class TestMotionBlur3D(BaseTester):
     # A shape check: each shape, kernel size and angle once, with every direction, mode and parameter form.
@@ -522,6 +538,22 @@ class TestMotionBlur3D(BaseTester):
         # the shared default is "replicate"
         self.assert_close(from_function, motion_blur3d(volume, *params, border_type="replicate"))
 
+    @pytest.mark.parametrize("mode", ["nearest", "bilinear"])
+    def test_under_default_device(self, mode, device, dtype):
+        # Python-number parameters and the nearest-neighbour source grid are built on the CPU, not on PyTorch's
+        # ambient default device; a meta default exposes both without accelerator hardware.
+        border_type = "replicate" if supports_replicate_padding_3d(device, dtype) else "constant"
+        volume = torch.rand(2, 2, 4, 6, 7, device=device, dtype=dtype, requires_grad=True)
+        expected = motion_blur3d(volume, 3, (30.0, 10.0, 20.0), 0.5, border_type=border_type, mode=mode)
+        expected_grad = torch.autograd.grad(expected.sum(), volume)[0]
+        with torch.device("meta"):
+            actual = motion_blur3d(volume, 3, (30.0, 10.0, 20.0), 0.5, border_type=border_type, mode=mode)
+            grad = torch.autograd.grad(actual.sum(), volume)[0]
+
+        assert actual.device == volume.device
+        self.assert_close(actual, expected)
+        self.assert_close(grad, expected_grad)
+
 
 class TestConventionsMotionBlur(BaseTester):
     """Pins for the angle and direction of the motion blurs, and for their filed defects."""
@@ -625,6 +657,24 @@ class TestConventionsMotionBlur(BaseTester):
         self.assert_close(out[1:], motion_blur(image[1:], 5, 90.0, -0.5))
         with pytest.raises(BaseError, match="same length"):
             motion_blur(image, 5, angle, 0.5)
+
+    def test_convention_motion_blur3d_tensor_angle_and_direction_are_per_sample(self, device, dtype):
+        self._skip_without_default_border(device, dtype, True)
+        volume = torch.zeros(2, 2, 5, 6, 7, device=device, dtype=dtype)
+        volume[0, :, 2, 2, 3] = 1.0
+        volume[1, 0, 3, 3, 2] = 1.0  # The other channel must stay empty.
+        angle = torch.tensor([[0.0, 90.0, 0.0], [0.0, 0.0, 90.0]], device=device, dtype=dtype)
+        direction = torch.tensor([1.0, -1.0], device=device, dtype=dtype)
+
+        # At direction +/-1 the three linear weights are proportional to 0, 1, 2, so the centre gets 1/3.
+        # By motion_blur3d's convention, pitch sends the heavy end toward -D and roll toward +H.
+        # The second sample reverses the roll streak with direction=-1.
+        expected = volume / 3
+        expected[0, :, 1, 2, 3] = 2 / 3
+        expected[1, 0, 3, 2, 2] = 2 / 3
+        self.assert_close(motion_blur3d(volume, 3, angle, direction), expected)
+        with pytest.raises(BaseError, match="same batch size"):
+            motion_blur3d(volume, 3, angle, 1.0)
 
     @pytest.mark.parametrize("volumetric", [False, True], ids=["MotionBlur", "MotionBlur3D"])
     def test_convention_motion_blur_modules_honour_mode_5164(self, volumetric, device, dtype):

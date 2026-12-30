@@ -2628,6 +2628,25 @@ class TestRectangleRandomErasing(BaseTester):
         res = f(input)
         self.assert_close(res[0], res[1])
 
+    @pytest.mark.parametrize("p", [0.0, 0.5, 1.0])
+    def test_empty_shared_batch_4429(self, p, device, dtype):
+        image = torch.empty(0, 3, 16, 24, device=device, dtype=dtype, requires_grad=True)
+        mask = torch.empty(0, 1, 16, 24, device=device, dtype=torch.long)
+        erase = RandomErasing(same_on_batch=True, p=p)
+
+        erased = erase(image)
+        replayed = erase(image, params=erase._params)
+        sequence = kornia.augmentation.AugmentationSequential(erase, data_keys=["input", "mask"])
+        erased_image, erased_mask = sequence(image, mask)
+        replayed_image, replayed_mask = sequence(image, mask, params=sequence._params)
+
+        for result in (erased, replayed, erased_image, replayed_image):
+            self.assert_close(result, image)
+            (gradient,) = torch.autograd.grad(result.sum(), image)
+            self.assert_close(gradient, torch.zeros_like(image))
+        self.assert_close(erased_mask, mask)
+        self.assert_close(replayed_mask, mask)
+
     @pytest.mark.applies_to(
         devices=("cpu",), reason="This regression exercises the CPU sampler with half tensor parameters."
     )
@@ -3344,6 +3363,36 @@ class TestRandomCrop(BaseTester):
         expected = torch.diag_embed(torch.cat((scale, scale.new_ones(1))))
         expected[:2, 2] = (scale - 1) / 2 - params["src"][0, 0].to(scale)
         self.assert_close(transform[0], expected)
+
+    @pytest.mark.device_agnostic
+    @pytest.mark.parametrize("cropping_mode", ["slice", "resample"])
+    @pytest.mark.parametrize("padding", [None, 1])
+    def test_crop_matrices_are_built_where_the_parameters_are_4531(self, cropping_mode, padding):
+        """The crop matrices are built on the CPU when the parameters are there, and copied to the input's device once.
+
+        Each small operation on MPS is a kernel launch, which cost ``RandomCrop`` about 1 ms per call (#4531).
+        ``meta`` stands in for the accelerator, so this runs on CPU-only machines too.
+        """
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class InputDeviceOps(TorchDispatchMode):
+            def __init__(self) -> None:
+                super().__init__()
+                self.ops: list = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if any(isinstance(arg, torch.Tensor) and arg.device.type == "meta" for arg in args):
+                    self.ops.append(func.overloadpacket.__name__)
+                return func(*args, **(kwargs or {}))
+
+        aug = RandomCrop((4, 5), padding=padding, cropping_mode=cropping_mode, p=1.0)
+        params = aug.forward_parameters((2, 3, 8, 9))
+        image = torch.empty(2, 3, 8, 9, device="meta")
+        with InputDeviceOps() as mode:
+            crop = aug._compute_crop_transformation(image, params, aug.flags)
+        assert crop.device.type == "cpu"
+        assert mode.ops == []
+        assert aug.compute_transformation(image, params, aug.flags).device.type == "meta"
 
     def test_fill_accepts_one_value_per_channel(self, device, dtype):
         image = torch.zeros(1, 3, 2, 2, device=device, dtype=dtype)
@@ -4916,6 +4965,15 @@ class TestNormalize(BaseTester):
         self.assert_close(Normalize(1e39, 1.0)(img), torch.full_like(img, -1e39), rtol=0.0, atol=0.0)
         self.assert_close(Denormalize(float("inf"), 1.0)(img), torch.full_like(img, float("inf")), rtol=0.0, atol=0.0)
 
+    def test_float64_cpu_image_under_another_default_device(self, device):
+        # The numbers are built on the CPU, not on the default device: under ``torch.device("mps")`` a float64 CPU
+        # image would otherwise ask MPS for a float64 tensor. The expected value is the NumPy reference's above.
+        img = ((torch.arange(18, dtype=torch.float64) * 0.37 + 0.11) % 1.0).reshape(1, 3, 2, 3)
+        with torch.device(device):
+            out = Normalize([0.485, 0.456, 0.406], (0.229, 0.224, 0.225))(img)
+        expected = torch.tensor(-0.026666666666665208, dtype=torch.float64)
+        self.assert_close(out[0, 2, 1, 2], expected, rtol=1e-12, atol=0.0)
+
 
 class TestDenormalize(BaseTester):
     # TODO: improve and implement more meaningful smoke tests e.g check for a consistent
@@ -5089,10 +5147,10 @@ class TestRandomFisheye(BaseTester):
         expected = torch.tensor([0.5205761288578419, 0.03817829207170546], device=device, dtype=torch.float64)
         self.assert_close(torch.stack([out[1, 2], out[4, 5]]), expected, rtol=1e-12, atol=0.0)
 
-    @pytest.mark.parametrize("default_dtype", [torch.float32, torch.float64])
-    def test_grid_dtype_changes_only_for_a_float64_image(self, device, default_dtype, monkeypatch):
-        # Only a float64 image gets a float64 grid. A float32 image keeps the grid built in the default dtype, so its
-        # result under a float64 default is unchanged; a grid built in the image's dtype would change it.
+    @pytest.mark.parametrize("default_dtype", [torch.float16, torch.float32, torch.float64])
+    def test_sampling_grid_has_at_least_float32_precision(self, device, default_dtype, monkeypatch):
+        # Float64 images use a float64 grid. Float32 images retain the default grid dtype,
+        # except when the default would build a low-precision sampling grid.
         if device.type == "mps":
             pytest.skip("MPS does not support float64")
         from kornia.augmentation._2d.geometric import fisheye as fisheye_module
@@ -5114,7 +5172,8 @@ class TestRandomFisheye(BaseTester):
                 aug(torch.rand(1, 1, 4, 5, device=device, dtype=image_dtype))
         finally:
             torch.set_default_dtype(original_dtype)
-        assert grid_dtypes == [default_dtype, torch.float64]
+        expected = torch.float32 if default_dtype == torch.float16 else default_dtype
+        assert grid_dtypes == [expected, torch.float64]
 
 
 class TestRandomElasticTransform(BaseTester):
@@ -5437,6 +5496,78 @@ class TestResize:
         expected = torch.tensor([[[sx, 0.0, (sx - 1) / 2], [0.0, sy, (sy - 1) / 2], [0.0, 0.0, 1.0]]])
         torch.testing.assert_close(aug.transform_matrix, expected.to(device, dtype))
         assert torch.isfinite(aug.inverse(out)).all()
+
+    def test_inverse_bilinear_align_corners_false_preserves_constant_image(self, device, dtype):
+        input = torch.ones(1, 1, 4, 4, device=device, dtype=dtype)
+
+        op = Resize((2, 2), align_corners=False)
+        resized = op(input)
+        restored = op.inverse(resized)
+
+        torch.testing.assert_close(restored, torch.ones_like(input))
+
+    def test_inverse_bilinear_align_corners_false_matches_interpolate(self, device, dtype):
+        input = torch.arange(35, device=device, dtype=dtype).reshape(1, 1, 5, 7)
+
+        op = Resize((3, 4), align_corners=False)
+        resized = op(input)
+        restored = op.inverse(resized)
+
+        expected = torch.nn.functional.interpolate(
+            resized,
+            size=(5, 7),
+            mode="bilinear",
+            align_corners=False,
+        )
+        torch.testing.assert_close(restored, expected)
+
+    @pytest.mark.parametrize("align_corners", [False, True])
+    @pytest.mark.parametrize(
+        "src_size, dst_size", [((4, 4), (2, 2)), ((1, 4), (1, 2))], ids=["4x4_to_2x2", "1x4_to_1x2"]
+    )
+    def test_inverse_bicubic_preserves_constant_image_7111(self, align_corners, src_size, dst_size, device, dtype):
+        img = torch.ones(1, 1, *src_size, device=device, dtype=dtype)
+        op = Resize(dst_size, resample="bicubic", align_corners=align_corners)
+        small = op(img)
+        restored = op.inverse(small)
+        torch.testing.assert_close(restored, torch.ones_like(img))
+
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_inverse_bicubic_matches_interpolate_7111(self, align_corners, device, dtype):
+        img = torch.arange(35, device=device, dtype=dtype).reshape(1, 1, 5, 7)
+        op = Resize((3, 4), resample="bicubic", align_corners=align_corners)
+        small = op(img)
+        restored = op.inverse(small)
+        expected = torch.nn.functional.interpolate(small, size=(5, 7), mode="bicubic", align_corners=align_corners)
+        torch.testing.assert_close(restored, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("align_corners", [False, True])
+    def test_inverse_bicubic_large_smooth_matches_interpolate_7111(self, align_corners, device, dtype):
+        # Avoids matrix rounding in float16/bfloat16 (0.018 / 0.29 on main for 224->96->224).
+        y = torch.linspace(0, 1, 224, device=device, dtype=dtype)[:, None]
+        x = torch.linspace(0, 1, 224, device=device, dtype=dtype)[None, :]
+        img = (0.5 * (y + x))[None, None]
+        op = Resize((96, 96), resample="bicubic", align_corners=align_corners)
+        small = op(img)
+        restored = op.inverse(small)
+        expected = torch.nn.functional.interpolate(small, size=(224, 224), mode="bicubic", align_corners=align_corners)
+        torch.testing.assert_close(restored, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize(
+        "src_size, dst_size, axis",
+        [((6, 7), (1, 7), -2), ((6, 7), (1, 4), -2), ((6, 7), (4, 1), -1)],
+        ids=["one_row_same_w", "one_row_scaled_w", "one_col_scaled_h"],
+    )
+    def test_inverse_bicubic_one_pixel_axis_preserves_6655_7111(self, src_size, dst_size, axis, device, dtype):
+        img = torch.ones(1, 2, *src_size, device=device, dtype=dtype)
+        op = Resize(dst_size, resample="bicubic", align_corners=True)
+        restored = op.inverse(op(img))
+        if axis == -2:
+            torch.testing.assert_close(restored[..., 0, :], torch.ones_like(restored[..., 0, :]))
+            assert (restored[..., 1:, :] == 0).all()
+        else:
+            torch.testing.assert_close(restored[..., :, 0], torch.ones_like(restored[..., :, 0]))
+            assert (restored[..., :, 1:] == 0).all()
 
 
 class TestSmallestMaxSize:

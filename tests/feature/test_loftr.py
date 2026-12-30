@@ -24,6 +24,7 @@ import torch
 import torch.nn.functional as F
 
 from kornia.feature import LoFTR
+from kornia.feature.efficient_loftr.utils.coarse_matching import CoarseMatching as EfficientCoarseMatching
 from kornia.feature.loftr import loftr as loftr_module
 from kornia.feature.loftr.backbone import ResNetFPN_8_2
 from kornia.feature.loftr.loftr import default_cfg
@@ -35,7 +36,7 @@ from kornia.feature.loftr.utils.fine_matching import FineMatching
 from kornia.feature.loftr.utils.position_encoding import PositionEncodingSine
 from kornia.geometry import resize, transform_points, warp_perspective
 
-from testing.base import BaseTester
+from testing.base import BaseTester, requires_torchscript
 from testing.casts import dict_to
 
 
@@ -308,6 +309,89 @@ class TestLoFTR(BaseTester):
         assert out["keypoints1"].shape == (0, 2)
         assert out["confidence"].shape == (0,)
         assert out["batch_indexes"].shape == (0,)
+
+
+class TestLoFTRStateDict(BaseTester):
+    @pytest.mark.parametrize("prefixed", [False, True])
+    @pytest.mark.parametrize("plain_dict", [False, True])
+    @pytest.mark.parametrize("assign", [False, True])
+    def test_load_state_dict_preserves_reusable_checkpoint(self, device, dtype, prefixed, plain_dict, assign):
+        parent = torch.nn.Module()
+        parent.matcher = LoFTR(None).to(device, dtype)
+        source = parent if prefixed else parent.matcher
+        state = source.state_dict()
+        if plain_dict:
+            state = dict(state)
+        entries = tuple(state.items())
+        metadata = copy.deepcopy(getattr(state, "_metadata", None))
+
+        standalone = LoFTR(None).to(device, dtype)
+        result = standalone.load_state_dict(state, assign=assign)
+        assert result.missing_keys == []
+        assert result.unexpected_keys == []
+        expected = parent.matcher.state_dict()
+        for name, value in standalone.state_dict().items():
+            self.assert_close(value, expected[name], rtol=0, atol=0)
+            if assign:
+                key = f"matcher.{name}" if prefixed else name
+                assert value.data_ptr() == state[key].data_ptr()
+        assert standalone.training  # Loading a checkpoint does not change the caller's mode.
+
+        assert tuple(state) == tuple(key for key, _ in entries)
+        assert all(state[key] is value for key, value in entries)
+        assert getattr(state, "_metadata", None) == metadata
+        # The same checkpoint still restores the model that produced it, including its matcher prefix.
+        source.load_state_dict(state)
+
+    @pytest.mark.parametrize("strict", [False, True])
+    @pytest.mark.parametrize("plain_dict", [False, True])
+    def test_incomplete_state_dict_is_not_rewritten(self, device, dtype, strict, plain_dict):
+        parent = torch.nn.Module()
+        parent.matcher = LoFTR(None).to(device, dtype)
+        state = parent.state_dict()
+        if plain_dict:
+            state = dict(state)
+        del state["matcher.backbone.conv1.weight"]
+        entries = tuple(state.items())
+        metadata = copy.deepcopy(getattr(state, "_metadata", None))
+
+        standalone = LoFTR(None).to(device, dtype)
+        if strict:
+            with pytest.raises(RuntimeError, match=r"backbone\.conv1\.weight"):
+                standalone.load_state_dict(state)
+        else:
+            result = standalone.load_state_dict(state, strict=False)
+            assert result.missing_keys == ["backbone.conv1.weight"]
+            assert result.unexpected_keys == []
+
+        assert tuple(state) == tuple(key for key, _ in entries)
+        assert all(state[key] is value for key, value in entries)
+        assert getattr(state, "_metadata", None) == metadata
+
+    @pytest.mark.parametrize("prefixed", [False, True])
+    @pytest.mark.parametrize("legacy", [False, True])
+    def test_batchnorm_checkpoint_version_is_preserved(self, device, dtype, prefixed, legacy):
+        parent = torch.nn.Module()
+        parent.matcher = LoFTR(None).to(device, dtype)
+        source = parent if prefixed else parent.matcher
+        state = source.state_dict()
+        prefix = "matcher." if prefixed else ""
+        assert state._metadata[f"{prefix}backbone.bn1"]["version"] == 2
+        del state[f"{prefix}backbone.bn1.num_batches_tracked"]
+        if legacy:
+            state = dict(state)  # Older BatchNorm checkpoints have no version or batch counter.
+        entries = tuple(state.items())
+        metadata = copy.deepcopy(getattr(state, "_metadata", None))
+
+        if legacy:
+            parent.matcher.load_state_dict(state)
+        else:
+            with pytest.raises(RuntimeError, match=r"backbone\.bn1\.num_batches_tracked"):
+                parent.matcher.load_state_dict(state)
+
+        assert tuple(state) == tuple(key for key, _ in entries)
+        assert all(state[key] is value for key, value in entries)
+        assert getattr(state, "_metadata", None) == metadata
 
 
 class TestLoFTRConfigIsPerInstance(BaseTester):
@@ -774,6 +858,29 @@ class TestCoarseMatchingSelection(BaseTester):
         for name, value in zip(("b_ids", "i_ids", "j_ids", "mconf"), expected):
             self.assert_close(data[name], value, rtol=0.0, atol=0.0)
 
+    @pytest.mark.applies_to(dtypes=("float16",), reason="FP16 intermediate rounding can break a mutual tie")
+    @pytest.mark.parametrize("matcher", [CoarseMatching, EfficientCoarseMatching])
+    def test_half_matching_keeps_native_softmax_pairs_across_grad_modes(self, device, dtype, matcher):
+        # The first two rows compete for column zero. Rounding exp(logit - max) to half before
+        # normalization changes which rows survive. Four channels make the feature divisor exactly two.
+        logits = torch.tensor(
+            [[[0.5498, -1.3105, -0.5967], [0.3921, -1.6758, -1.6367], [-1.8125, 1.0156, 0.2346]]],
+            device=device,
+            dtype=dtype,
+        )
+        feat0 = F.pad(logits, (0, 1)).mul(2).requires_grad_()
+        feat1 = torch.eye(4, device=device, dtype=dtype)[:3].mul(2).unsqueeze(0)
+        cfg = {**self.CFG, "thr": 0.2, "dsmax_temperature": 1.0, "fp16matmul": False, "skip_softmax": False}
+        cm = matcher(cfg).eval()
+        reference = logits.softmax(1) * logits.softmax(2)
+        for enabled in (True, False):
+            data = {"hw0_c": (1, 3), "hw1_c": (1, 3), "stride_c": 8}
+            with torch.set_grad_enabled(enabled):
+                cm(feat0, feat1, data)
+            expected = self._reference_selection(cm, reference, data)
+            for name, value in zip(("b_ids", "i_ids", "j_ids", "mconf"), expected):
+                self.assert_close(data[name], value, rtol=0, atol=0)
+
     @pytest.mark.parametrize("requires_grad", [False, True])
     @pytest.mark.parametrize("masked", [False, True])
     def test_dual_softmax_is_the_product_of_both_softmaxes(self, device, dtype, requires_grad, masked):
@@ -1101,6 +1208,7 @@ class TestLinearAttention(BaseTester):
         for grad in torch.autograd.grad(out.sum(), (q, k, v)):
             self.assert_close(grad, torch.zeros_like(grad), rtol=0.0, atol=0.0)
 
+    @requires_torchscript
     @pytest.mark.parametrize("kv_len", [5, 1024])
     def test_jit_uniform_average(self, device, dtype, kv_len):
         q = torch.ones(1, 3, 8, 32, device=device, dtype=dtype)

@@ -26,6 +26,7 @@ from torch import nn
 import kornia.augmentation as K
 from kornia.augmentation.base import _AugmentationBase
 from kornia.augmentation.utils.helpers import _raise_input_rank_error
+from kornia.augmentation.utils.random import _with_generator
 from kornia.contrib.extract_patches import extract_tensor_patches
 from kornia.core.check import KORNIA_CHECK_SHAPE
 from kornia.core.ops import _device_literal
@@ -35,7 +36,7 @@ from kornia.geometry.keypoints import Keypoints
 
 from .base import SequentialBase
 from .image import ImageSequential
-from .ops import InputSequentialOps
+from .ops import _TPS_IMAGE_OPTIONS, InputSequentialOps, _tps_state_from_extra_args, _TPSFrameState, _TPSImageOptions
 from .params import ParamItem, PatchParamItem
 
 __all__ = ["PatchSequential"]
@@ -384,13 +385,17 @@ class PatchSequential(ImageSequential):
             restored_tensor = F.pad(restored_tensor, [-max(i, 0) for i in pad])
         return restored_tensor
 
-    def forward_parameters(self, batch_shape: torch.Size) -> List[PatchParamItem]:
+    @_with_generator
+    def forward_parameters(
+        self, batch_shape: torch.Size, *, generator: torch.Generator | None = None
+    ) -> List[PatchParamItem]:
         """Generate patch-level parameters for a forward pass.
 
         Args:
             batch_shape: Image shape ``(B, C, H, W)`` or extracted patch shape ``(B, N, C, h, w)``,
                 with ``N = grid_size[0] * grid_size[1]``. Image shapes are converted to patch shapes
                 using this container's ``grid_size`` and ``padding`` without allocating an image.
+            generator: Optional call-local stream; otherwise use the configured or global stream.
 
         Returns:
             List of :class:`PatchParamItem` entries, including patch indices and
@@ -457,35 +462,45 @@ class PatchSequential(ImageSequential):
                     else:
                         yield ParamItem(s[0], None), i
         else:
-            for i, nchild in enumerate(self.named_children()):
+            for i, nchild in enumerate(self._modules.items()):
                 if isinstance(nchild[1], (_AugmentationBase, SequentialBase, K.MixAugmentationBaseV2)):
                     yield ParamItem(nchild[0], nchild[1].forward_parameters(torch.Size(batch_shape[1:]))), i
                 else:
                     yield ParamItem(nchild[0], None), i
 
-    def forward_by_params(self, input: torch.Tensor, params: List[PatchParamItem]) -> torch.Tensor:
+    def forward_by_params(
+        self, input: torch.Tensor, params: List[PatchParamItem], _tps_state: Optional[_TPSFrameState] = None
+    ) -> torch.Tensor:
         """Apply module parameters to selected patch indices.
 
         Args:
             input: Tensor of extracted patches.
             params: Patch operation payloads with ``indices`` and per-module params.
+            _tps_state: Optional transaction owned by the enclosing image call.
 
         Returns:
             Augmented patch tensor.
         """
         in_shape = input.shape
         input = input.reshape(-1, *in_shape[-3:])
+        tps_state = _tps_state
+        if tps_state is None and any(isinstance(child, K.RandomThinPlateSpline) for child in self.modules()):
+            tps_state = _TPSFrameState()
+        extra_args = {} if tps_state is None else {_TPS_IMAGE_OPTIONS: _TPSImageOptions({}, state=tps_state)}
 
         for patch_param in params:
             # input, out_param = self.apply_by_param(input, params=patch_param)
             module = self.get_submodule(patch_param.param.name)
             indices = _patch_indices(patch_param.indices, input.device)
             _input = input[indices]
-            output = InputSequentialOps.transform(_input, module, patch_param.param, extra_args={})
+            output = InputSequentialOps.transform(_input, module, patch_param.param, extra_args=extra_args)
             # Mix operations may promote to their parameter dtype; the patch buffer retains the image dtype.
             input[indices] = output.to(input)
 
-        return input.reshape(in_shape)
+        output = input.reshape(in_shape)
+        if tps_state is not None and _tps_state is None:
+            tps_state.publish()
+        return output
 
     def transform_inputs(
         self, input: torch.Tensor, params: Optional[List[PatchParamItem]], extra_args: Optional[Dict[str, Any]] = None
@@ -495,7 +510,7 @@ class PatchSequential(ImageSequential):
         Args:
             input: Input image tensor.
             params: Patch-level parameters from :meth:`forward_parameters`, or ``None`` to generate them.
-            extra_args: Optional runtime overrides (unused in this implementation).
+            extra_args: Optional runtime options; the internal TPS transaction is shared with the enclosing call.
 
         Returns:
             Augmented image tensor after extract-transform-restore.
@@ -504,8 +519,18 @@ class PatchSequential(ImageSequential):
         input = self.extract_patches(input, self.grid_size, pad)
         if params is None:
             params = self.forward_parameters(input.shape)
-        input = self.forward_by_params(input, params)
+        tps_state = _tps_state_from_extra_args(extra_args)
+        publish_tps = False
+        if tps_state is None and any(isinstance(child, K.RandomThinPlateSpline) for child in self.modules()):
+            tps_state = _TPSFrameState()
+            publish_tps = True
+        if tps_state is None:
+            input = self.forward_by_params(input, params)
+        else:
+            input = self.forward_by_params(input, params, _tps_state=tps_state)
         input = self.restore_from_patches(input, self.grid_size, pad=pad)
+        if publish_tps and tps_state is not None:
+            tps_state.publish()
         self._params = params
 
         return input
@@ -674,7 +699,14 @@ class PatchSequential(ImageSequential):
 
         raise NotImplementedError("PatchSequential inverse cannot be used with geometric transformations.")
 
-    def forward(self, input: torch.Tensor, params: Optional[List[PatchParamItem]] = None) -> torch.Tensor:
+    @_with_generator
+    def forward(
+        self,
+        input: torch.Tensor,
+        params: Optional[List[PatchParamItem]] = None,
+        *,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
         """Augment an image batch, optionally replaying previously generated patch parameters."""
         if isinstance(input, (tuple,)):
             raise ValueError("tuple input is not currently supported.")
