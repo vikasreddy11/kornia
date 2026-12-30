@@ -238,14 +238,27 @@ The `SmolVLM2` model is a compact vision-language model that pairs a SigLIP visi
    .. code-block:: python
 
        import torch
-       from kornia.models.smolvlm2 import SmolVLM2Config, SmolVLM2ForConditionalGeneration
+       from kornia.models.siglip2.config import SigLip2VisionConfig
+       from kornia.models.smolvlm2 import SmolVLM2Config, SmolVLM2ForConditionalGeneration, SmolVLM2TextConfig
 
-       config = SmolVLM2Config()
+       # a tiny random config; SmolVLM2Config() builds the full-size model, which needs over 8 GiB
+       config = SmolVLM2Config(
+           vision_config=SigLip2VisionConfig(
+                image_size=32, patch_size=16, hidden_size=32,
+                num_hidden_layers=1, num_attention_heads=2, intermediate_size=64,
+           ),
+           text_config=SmolVLM2TextConfig(
+                vocab_size=100, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+                num_attention_heads=2, num_key_value_heads=1, max_position_embeddings=16, pad_token_id=0,
+           ),
+           scale_factor=2,
+           image_token_id=99,
+       )
        model = SmolVLM2ForConditionalGeneration(config).eval()
 
-       # a 384x384 image gives a 27x27 patch grid, so 729 / 3**2 = 81 <image> tokens
-       pixel_values = torch.randn(1, 3, 384, 384)
-       image_block = [config.image_token_id] * 81
+       # a 32x32 image gives a 2x2 patch grid, so 4 / 2**2 = 1 <image> token
+       pixel_values = torch.randn(1, 3, 32, 32)
+       image_block = [config.image_token_id] * 1
        input_ids = torch.tensor([[1, *image_block, 10, 11, 12]])
 
        with torch.no_grad():
