@@ -84,10 +84,8 @@ class SmolVLM2Config:
     contributes :math:`729 / 3^2 = 81` tokens to the decoder.
 
     Note:
-        The checkpoint's vision activation is ``gelu_pytorch_tanh``; Kornia's
-        ``SigLip2VisionModel`` currently hard-codes exact ``nn.GELU`` (the same
-        approximation difference applies to the PaliGemma model, which shares
-        the tower).
+        The checkpoint's vision activation is ``gelu_pytorch_tanh``, which is the
+        default of ``vision_config.hidden_act``.
 
     Args:
         vision_config: Configuration for the SigLIP vision encoder used as the
